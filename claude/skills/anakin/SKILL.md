@@ -29,10 +29,11 @@ aic ws go pess               # vai pro workspace (nome exato ou começo do nome)
 
 ```bash
 aic add 'comprar presente da Ana @sexta'
+aic add 'PR do cálculo de juros #review'   # já nasce em code review
 aic done 3f9a            # 4+ caracteres do id
 ```
 
-- Tarefa é só título e data: `@hoje` `@amanha` `@sexta` `@12/10` `@+3`. Sem `@`, fica sem data. Não tem vínculo com sessão nem workspace.
+- Tarefa é só título e data: `@hoje` `@amanha` `@sexta` `@12/10` `@+3`. Sem `@`, fica sem data. `#tag` vira tag; duas são status: `#bloqueado` (vermelha, travada) e `#review` (em code review, esperando revisão). Não tem vínculo com sessão nem workspace.
 - Uma tarefa por chamada; título curto e acionável.
 
 ## Sessões (terminais)

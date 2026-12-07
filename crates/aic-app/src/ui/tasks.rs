@@ -3,12 +3,12 @@
 //!
 //! Tudo tem tecla (fora dos campos): `n` escreve, `h/l` escolhe o dia da nova, `j/k` anda, `J/K` sobe/desce
 //! no dia, `x` conclui, `e` edita, `< >` muda o dia, `1 2 3 0` hoje/amanhã/semana/sem data, `H` atrasadas pra
-//! hoje, `d` apaga, `u` desfaz, `o` abre o link, `c` alterna Em andamento / Concluídas, `t` tags, `b` bloqueia, `m` motivo
+//! hoje, `d` apaga, `u` desfaz, `o` abre o link, `c` alterna Em andamento / Backlog / Concluídas, `f` fazendo/parada, `F` volta pra não comecei, `t` tags, `b` bloqueia, `r` code review, `m` motivo
 //! ou descrição, `Esc` volta pros terminais. `#tag` no texto da tarefa nova também vira tag.
 
 use aic_core::quickadd::{self, due_label, parse_date};
-use aic_core::{Id, TAG_BLOCKED, Task, parse_tags};
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use aic_core::{Id, Stage, TAG_BLOCKED, TAG_REVIEW, Task, parse_tags};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use egui::{Align, Color32, FontId, Key, Layout, Modifiers, RichText, Sense, Stroke, TextEdit, Ui};
 
 use crate::app::{App, ToastKind, View};
@@ -52,6 +52,8 @@ impl Default for TasksState {
 pub enum Tab {
     #[default]
     Open,
+    /// Fazendo agora · Bloqueadas · Paradas · Não comecei.
+    Backlog,
     Done,
 }
 
@@ -59,6 +61,7 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Tab::Open => "Em andamento",
+            Tab::Backlog => "Backlog",
             Tab::Done => "Concluídas",
         }
     }
@@ -118,7 +121,7 @@ impl Field {
     fn hint(self) -> &'static str {
         match self {
             Field::Title => "",
-            Field::Tags => "#infra #bloqueado  (Enter salva · Esc cancela)",
+            Field::Tags => "#infra #bloqueado #review  (Enter salva · Esc cancela)",
             Field::Notes => "por que está bloqueada, ou o que é  (Enter salva · Esc cancela)",
         }
     }
@@ -144,6 +147,58 @@ pub enum Group {
     NoDate,
     /// Na subaba Concluídas: mostra a hora em que concluiu.
     Finished,
+    /// Na subaba Backlog. `None` = bloqueadas (que não estou fazendo).
+    Stage(Option<Stage>),
+    /// Na subaba Backlog: em code review (e não bloqueadas nem fazendo).
+    Review,
+}
+
+/// Backlog: o que estou fazendo, o que travou, o que larguei e o que nem comecei.
+/// Grupos vazios não aparecem, menos o "Fazendo agora".
+pub fn backlog_groups(tasks: &[Task]) -> Vec<(Group, Vec<&Task>)> {
+    let open: Vec<&Task> = tasks.iter().filter(|t| !t.done).collect();
+    let pick = |f: &dyn Fn(&Task) -> bool| -> Vec<&Task> {
+        open.iter().copied().filter(|t| f(t)).collect()
+    };
+    let mut doing = pick(&|t| t.stage() == Stage::Doing);
+    doing.sort_by_key(|t| t.doing_since);
+    let mut blocked = pick(&|t| t.stage() != Stage::Doing && t.blocked());
+    blocked.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    let waiting = |t: &Task| t.blocked() || t.in_review();
+    let mut review = pick(&|t| t.stage() != Stage::Doing && !t.blocked() && t.in_review());
+    review.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    let mut paused = pick(&|t| t.stage() == Stage::Paused && !waiting(t));
+    paused.sort_by_key(|t| std::cmp::Reverse(t.paused_at));
+    let mut todo = pick(&|t| t.stage() == Stage::Todo && !waiting(t));
+    todo.sort_by(|a, b| {
+        // com data primeiro, depois sem data
+        (a.due.is_none(), a.due, a.rank, a.created_at)
+            .partial_cmp(&(b.due.is_none(), b.due, b.rank, b.created_at))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut out = vec![(Group::Stage(Some(Stage::Doing)), doing)];
+    for (g, v) in [
+        (Group::Stage(None), blocked),
+        (Group::Review, review),
+        (Group::Stage(Some(Stage::Paused)), paused),
+        (Group::Stage(Some(Stage::Todo)), todo),
+    ] {
+        if !v.is_empty() {
+            out.push((g, v));
+        }
+    }
+    out
+}
+
+/// "agora", "5 min", "3 h", "2 d".
+fn ago(at: DateTime<Utc>) -> String {
+    let m = (Utc::now() - at).num_minutes().max(0);
+    match m {
+        0 => "agora".into(),
+        1..=59 => format!("{m} min"),
+        60..=1439 => format!("{} h", m / 60),
+        _ => format!("{} d", m / 1440),
+    }
 }
 
 /// Grupos e suas tarefas abertas, na ordem da tela.
@@ -238,6 +293,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .iter()
             .flat_map(|(_, v)| v.iter().map(|t| t.id))
             .collect(),
+        Tab::Backlog => backlog_groups(&app.tasks)
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|t| t.id))
+            .collect(),
         Tab::Done => done_groups(&app.tasks)
             .iter()
             .flat_map(|(_, v)| v.iter().map(|t| t.id))
@@ -261,6 +320,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(&mut c, |ui| list(app, ui, &mut st, today, &theme));
+        }
+        Tab::Backlog => {
+            c.label(
+                RichText::new("f começa / para · F volta pra não comecei · b bloqueia · r code review · x conclui · c troca a subaba")
+                    .small()
+                    .color(theme.faint),
+            );
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut c, |ui| backlog_list(app, ui, &mut st, today, &theme));
         }
         Tab::Done => {
             done_summary(app, &mut c, today, &theme);
@@ -306,7 +375,8 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
     }
     if press(Key::C) {
         let next = match st.tab {
-            Tab::Open => Tab::Done,
+            Tab::Open => Tab::Backlog,
+            Tab::Backlog => Tab::Done,
             Tab::Done => Tab::Open,
         };
         set_tab(st, next);
@@ -365,6 +435,15 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
         }
         if press(Key::B) {
             toggle_blocked(app, st, t);
+        }
+        if press(Key::R) {
+            toggle_review(app, t.id);
+        }
+        if !t.done && text("F") {
+            app.update_task(id, |x| x.reset_stage());
+        }
+        if !t.done && press(Key::F) {
+            toggle_doing(app, t.id);
         }
     }
     if press(Key::O)
@@ -456,12 +535,36 @@ fn reorder(app: &mut App, id: Id, mv: Move) {
     }
 }
 
+/// `f`: começa a fazer ou para, com um aviso.
+fn toggle_doing(app: &mut App, id: Id) {
+    let mut on = false;
+    app.update_task(id, |x| on = x.toggle_doing());
+    if let Some(t) = app.tasks.iter().find(|t| t.id == id) {
+        let msg = if on { "Fazendo agora" } else { "Parada" };
+        app.toast(&format!("{msg}: {}", t.title), ToastKind::Info);
+    }
+}
+
 /// Liga/desliga o `bloqueado`. Ao bloquear sem motivo escrito, já abre o campo do motivo.
 fn toggle_blocked(app: &mut App, st: &mut TasksState, t: &Task) {
     let mut on = false;
     app.update_task(t.id, |x| on = x.toggle_tag(TAG_BLOCKED));
     if on && t.notes.trim().is_empty() {
         st.editing = Some((t.id, Field::Notes, String::new()));
+    }
+}
+
+/// Liga/desliga o `review` (code review), com um aviso.
+fn toggle_review(app: &mut App, id: Id) {
+    let mut on = false;
+    app.update_task(id, |x| on = x.toggle_tag(TAG_REVIEW));
+    if let Some(t) = app.tasks.iter().find(|t| t.id == id) {
+        let msg = if on {
+            "Em code review"
+        } else {
+            "Saiu do code review"
+        };
+        app.toast(&format!("{msg}: {}", t.title), ToastKind::Info);
     }
 }
 
@@ -580,7 +683,7 @@ fn composer(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, t
             egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Nova tarefa")
         });
         let title = title.on_hover_text(
-            "n escreve · #tag vira tag (#bloqueado fica vermelha) · Enter cria · Esc sai do campo",
+            "n escreve · #tag vira tag (#bloqueado fica vermelha, #review em code review) · Enter cria · Esc sai do campo",
         );
         if std::mem::take(&mut st.focus_input) {
             title.request_focus();
@@ -650,7 +753,9 @@ fn list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme
             Group::Day(d) if *d == today => (day_title(*d, today), theme.accent_hi),
             Group::Day(d) => (day_title(*d, today), theme.ink),
             Group::Later => ("Mais tarde".to_string(), theme.dim),
-            Group::NoDate | Group::Finished => ("Sem data".to_string(), theme.dim),
+            Group::NoDate | Group::Finished | Group::Stage(_) | Group::Review => {
+                ("Sem data".to_string(), theme.dim)
+            }
         };
         ui.add_space(8.0);
         let header = ui.horizontal(|ui| {
@@ -693,6 +798,47 @@ fn list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme
             .clicked()
         {
             set_tab(st, Tab::Done);
+        }
+    }
+    ui.add_space(24.0);
+}
+
+/// Subaba Backlog: os grupos de `backlog_groups`.
+fn backlog_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme: &Theme) {
+    let owned: Vec<(Group, Vec<Task>)> = backlog_groups(&app.tasks)
+        .into_iter()
+        .map(|(g, v)| (g, v.into_iter().cloned().collect()))
+        .collect();
+    for (group, tasks) in owned {
+        let (title, color) = match group {
+            Group::Stage(Some(Stage::Doing)) => ("Fazendo agora", theme.accent_hi),
+            Group::Stage(None) => ("Bloqueadas", theme.err),
+            Group::Review => ("Em code review", theme.attention),
+            Group::Stage(Some(Stage::Paused)) => ("Paradas (comecei e larguei)", theme.warn),
+            _ => ("Não comecei", theme.dim),
+        };
+        ui.add_space(8.0);
+        let header = ui.label(
+            RichText::new(format!("{title} · {}", tasks.len()))
+                .strong()
+                .color(color),
+        );
+        let r = header.rect;
+        ui.painter().hline(
+            r.left()..=ui.max_rect().right(),
+            r.bottom() + 2.0,
+            Stroke::new(1.0, theme.border),
+        );
+        ui.add_space(4.0);
+        if tasks.is_empty() {
+            ui.label(
+                RichText::new("Nada agora. Selecione uma tarefa e aperte f pra começar.")
+                    .small()
+                    .color(theme.dim),
+            );
+        }
+        for t in &tasks {
+            row(app, ui, st, t, &group, today, theme);
         }
     }
     ui.add_space(24.0);
@@ -765,7 +911,7 @@ fn done_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, 
 
 const ROW_H: f32 = 26.0;
 const NOTE_H: f32 = 16.0;
-const ROW_KEYS: &str = "x conclui · e edita · t tags · b bloqueia · m motivo/descrição · J K sobe/desce no dia · Home End topo/fim do dia · < > muda o dia · 1 2 3 0 hoje/amanhã/semana/sem data · d apaga";
+const ROW_KEYS: &str = "f começa/para · F não comecei · x conclui · e edita · t tags · b bloqueia · r code review · m motivo/descrição · J K sobe/desce no dia · Home End topo/fim do dia · < > muda o dia · 1 2 3 0 hoje/amanhã/semana/sem data · d apaga";
 
 /// Chip desenhado direto no painter, alinhado pela direita em `right`. Devolve a largura.
 fn paint_chip(ui: &Ui, right: f32, cy: f32, text: &str, color: Color32, theme: &Theme) -> f32 {
@@ -797,6 +943,8 @@ fn row(
 ) {
     let selected = st.selected == Some(t.id);
     let blocked = t.blocked() && !t.done;
+    // bloqueada ganha: a cor de review só aparece quando não está bloqueada
+    let review = t.in_review() && !t.done && !blocked;
     let editing = st
         .editing
         .as_ref()
@@ -815,15 +963,18 @@ fn row(
     } else if blocked {
         ui.painter()
             .rect_filled(rect, theme.radius(), theme.err.gamma_multiply(0.08));
+    } else if review {
+        ui.painter()
+            .rect_filled(rect, theme.radius(), theme.attention.gamma_multiply(0.08));
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, theme.radius(), theme.bg2);
     }
-    if blocked {
-        // faixa vermelha à esquerda
+    if blocked || review {
+        // faixa à esquerda: vermelha (bloqueada) ou da cor de atenção (code review)
         ui.painter().rect_filled(
             egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
             0.0,
-            theme.err,
+            if blocked { theme.err } else { theme.attention },
         );
     }
 
@@ -835,6 +986,8 @@ fn row(
         theme.accent_hi
     } else if blocked {
         theme.err
+    } else if review {
+        theme.attention
     } else {
         theme.dim
     };
@@ -914,12 +1067,30 @@ fn row(
         }
     }
 
-    // tags, da direita pra esquerda; `bloqueado` vermelho e sempre mais perto do título
+    // fazendo agora / parada há quanto tempo
+    if !t.done {
+        let chip = match (t.doing_since, t.paused_at) {
+            (Some(at), _) => Some((format!("▶ fazendo · {}", ago(at)), theme.accent_hi)),
+            (None, Some(at)) => Some((format!("⏸ parada há {}", ago(at)), theme.warn)),
+            _ => None,
+        };
+        if let Some((label, color)) = chip
+            && title_right - rect.left() >= 200.0
+        {
+            title_right -=
+                paint_chip(ui, title_right - 4.0, line.center().y, &label, color, theme) + 4.0;
+        }
+    }
+
+    // tags, da direita pra esquerda; `review` e `bloqueado` (vermelho) sempre mais perto do título
     if editing != Some(Field::Tags) {
-        let mut tags: Vec<&String> = t.tags.iter().filter(|g| *g != TAG_BLOCKED).collect();
+        let special = |g: &String| g == TAG_BLOCKED || g == TAG_REVIEW;
+        let mut tags: Vec<&String> = t.tags.iter().filter(|g| !special(g)).collect();
         tags.reverse();
-        if t.blocked() {
-            tags.push(&t.tags[t.tags.iter().position(|g| g == TAG_BLOCKED).unwrap_or(0)]);
+        for s in [TAG_REVIEW, TAG_BLOCKED] {
+            if let Some(g) = t.tags.iter().find(|g| *g == s) {
+                tags.push(g);
+            }
         }
         for g in tags {
             // não deixa as tags comerem o título todo
@@ -928,6 +1099,8 @@ fn row(
             }
             let color = if g == TAG_BLOCKED && !t.done {
                 theme.err
+            } else if g == TAG_REVIEW && !t.done {
+                theme.attention
             } else if t.done {
                 theme.faint
             } else {
@@ -1039,6 +1212,23 @@ fn row(
             }
         }
         ui.separator();
+        if !t.done {
+            let label = if t.doing_since.is_some() {
+                "Parar  (f)"
+            } else {
+                "Começar a fazer  (f)"
+            };
+            if ui.button(label).clicked() {
+                toggle_doing(app, t.id);
+                ui.close();
+            }
+            if t.stage() != Stage::Todo && ui.button("Voltar pra não comecei  (Shift+F)").clicked()
+            {
+                app.update_task(t.id, |x| x.reset_stage());
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("Editar  (e)").clicked() {
             start_edit(st, t, Field::Title);
             ui.close();
@@ -1057,6 +1247,18 @@ fn row(
             .clicked()
         {
             toggle_blocked(app, st, t);
+            ui.close();
+        }
+        let review_label = if t.in_review() {
+            "Tirar do code review  (r)"
+        } else {
+            "Mandar pra code review  (r)"
+        };
+        if ui
+            .button(RichText::new(review_label).color(theme.attention))
+            .clicked()
+        {
+            toggle_review(app, t.id);
             ui.close();
         }
         if ui.button("Motivo / descrição  (m)").clicked() {
@@ -1158,6 +1360,35 @@ mod tests {
     }
 
     #[test]
+    fn backlog_separa_fazendo_parada_e_nao_comecei() {
+        let mut a = task("a", None);
+        let mut b = task("b", None);
+        let c = task("c", Some(day(10)));
+        let mut d = task("d", None);
+        assert!(a.toggle_doing());
+        assert!(b.toggle_doing());
+        assert!(!b.toggle_doing());
+        d.toggle_tag(TAG_BLOCKED);
+        let mut e = task("e", None);
+        e.toggle_tag(TAG_REVIEW);
+        let v = vec![a.clone(), b, c, d, e];
+        let g = backlog_groups(&v);
+        let names = |i: usize| g[i].1.iter().map(|t| t.title.as_str()).collect::<Vec<_>>();
+        assert_eq!(g[0].0, Group::Stage(Some(Stage::Doing)));
+        assert_eq!(names(0), ["a"]);
+        assert_eq!(g[1].0, Group::Stage(None));
+        assert_eq!(names(1), ["d"]);
+        assert_eq!(g[2].0, Group::Review);
+        assert_eq!(names(2), ["e"]);
+        assert_eq!(names(3), ["b"]);
+        assert_eq!(names(4), ["c"]);
+        // concluir tira do backlog
+        a.done = true;
+        a.touch();
+        assert_eq!(a.stage(), Stage::Todo);
+    }
+
+    #[test]
     fn concluida_sai_dos_grupos() {
         let mut t = task("x", Some(day(10)));
         t.done = true;
@@ -1239,6 +1470,11 @@ mod tests {
         assert!(!t.toggle_tag(TAG_BLOCKED));
         assert!(!t.blocked());
         assert_eq!(parse_tags("#Infra, api  #infra"), vec!["infra", "api"]);
+        assert!(!t.in_review());
+        assert!(t.toggle_tag("#Review"));
+        assert!(t.in_review());
+        assert!(!t.toggle_tag(TAG_REVIEW));
+        assert!(!t.in_review());
         assert_eq!(
             Field::Tags.initial(&{
                 t.tags = parse_tags("a b");

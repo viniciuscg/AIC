@@ -276,8 +276,18 @@ fn tasks_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
     let today = chrono::Local::now().date_naive();
     let open = app.tasks.iter().filter(|t| !t.done).count();
     let blocked = app.tasks.iter().filter(|t| !t.done && t.blocked()).count();
+    let review = app
+        .tasks
+        .iter()
+        .filter(|t| !t.done && t.in_review())
+        .count();
     let done_today = super::tasks::done_since(&app.tasks, today);
-    let tabs = [Tab::Open, Tab::Done];
+    let doing = app
+        .tasks
+        .iter()
+        .filter(|t| !t.done && t.doing_since.is_some())
+        .count();
+    let tabs = [Tab::Open, Tab::Backlog, Tab::Done];
     let items: Vec<Item> = tabs
         .iter()
         .map(|tab| {
@@ -300,6 +310,22 @@ fn tasks_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
                             FONT - 1.0,
                         );
                     }
+                    if review > 0 {
+                        push(
+                            &mut job,
+                            &format!(" · {review} review"),
+                            theme.attention,
+                            FONT - 1.0,
+                        );
+                    }
+                }
+                Tab::Backlog => {
+                    let (txt, color) = if doing > 0 {
+                        (format!(" {doing} fazendo"), theme.accent_hi)
+                    } else {
+                        (" nada em andamento".to_string(), theme.faint)
+                    };
+                    push(&mut job, &txt, color, FONT - 1.0);
                 }
                 Tab::Done if done_today > 0 => {
                     push(

@@ -225,6 +225,16 @@ fn is_zero(n: &f64) -> bool {
 
 /// Tag especial: a tarefa fica vermelha e o motivo vai em `notes`.
 pub const TAG_BLOCKED: &str = "bloqueado";
+/// Tag especial: a tarefa está em code review (esperando alguém revisar).
+pub const TAG_REVIEW: &str = "review";
+
+/// Situação no backlog: fazendo agora, parada (comecei e larguei) ou não comecei.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Doing,
+    Paused,
+    Todo,
+}
 
 /// Uma linha da lista de tarefas: título, data, tags e descrição. Não tem ligação com sessões.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -247,6 +257,12 @@ pub struct Task {
     /// Posição dentro do dia (`J`/`K` na aba Tarefas). Menor vem antes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rank: f64,
+    /// Desde quando estou fazendo agora (`f` na aba Tarefas). `None` = não está sendo feita.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing_since: Option<DateTime<Utc>>,
+    /// Quando parei de fazer: já comecei e larguei. `None` = nunca comecei (ou estou fazendo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<DateTime<Utc>>,
     /// Status de antes da v2: só é lido, pra virar `done` (ver `Store::tasks`).
     #[serde(default, skip_serializing)]
     pub status: Option<String>,
@@ -266,6 +282,8 @@ impl Task {
             tags: vec![],
             notes: String::new(),
             rank: 0.0,
+            doing_since: None,
+            paused_at: None,
             status: None,
             created_at: now,
             updated_at: now,
@@ -278,9 +296,44 @@ impl Task {
         self.updated_at = now;
         if !self.done {
             self.done_at = None;
-        } else if self.done_at.is_none() {
-            self.done_at = Some(now);
+        } else {
+            if self.done_at.is_none() {
+                self.done_at = Some(now);
+            }
+            // concluída sai do backlog
+            self.doing_since = None;
+            self.paused_at = None;
         }
+    }
+
+    /// Onde a tarefa está no backlog.
+    pub fn stage(&self) -> Stage {
+        if self.doing_since.is_some() {
+            Stage::Doing
+        } else if self.paused_at.is_some() {
+            Stage::Paused
+        } else {
+            Stage::Todo
+        }
+    }
+
+    /// `f`: começa a fazer, ou para (e fica como parada). Devolve se ficou fazendo.
+    pub fn toggle_doing(&mut self) -> bool {
+        let now = Utc::now();
+        if self.doing_since.take().is_some() {
+            self.paused_at = Some(now);
+            false
+        } else {
+            self.doing_since = Some(now);
+            self.paused_at = None;
+            true
+        }
+    }
+
+    /// Volta pra "não comecei".
+    pub fn reset_stage(&mut self) {
+        self.doing_since = None;
+        self.paused_at = None;
     }
 
     /// Hora da conclusão (as antigas usam a última mudança).
@@ -290,6 +343,11 @@ impl Task {
 
     pub fn blocked(&self) -> bool {
         self.tags.iter().any(|t| t == TAG_BLOCKED)
+    }
+
+    /// Em code review (`#review`, ou `r` na aba Tarefas).
+    pub fn in_review(&self) -> bool {
+        self.tags.iter().any(|t| t == TAG_REVIEW)
     }
 
     /// Põe a tag se não tiver, tira se tiver. Devolve se ficou com ela.

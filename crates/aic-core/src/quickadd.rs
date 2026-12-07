@@ -1,6 +1,6 @@
 //! Uma linha de texto vira tarefa: `pagar boleto @sexta`. O `@data` é opcional e pode estar em
 //! qualquer posição; o resto é o título. `@fulano` que não é data fica no título. `#tag` vira tag
-//! (`#bloqueado` deixa a tarefa vermelha).
+//! (`#bloqueado` deixa a tarefa vermelha, `#review` marca code review).
 
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 
@@ -156,6 +156,9 @@ mod tests {
         let p = parse("subir o deploy #Infra #bloqueado @sexta #infra", today());
         assert_eq!(p.title, "subir o deploy");
         assert_eq!(p.tags, vec!["infra", "bloqueado"]);
+        // `#review` é o status de code review
+        let r = parse("PR do juros #review", today());
+        assert_eq!(r.tags, vec![crate::TAG_REVIEW]);
         assert!(p.due.is_some());
         // `#` sozinho fica no título
         assert_eq!(parse("item # 3", today()).title, "item # 3");

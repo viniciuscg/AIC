@@ -90,9 +90,13 @@ Uma lista à parte, no jeito do "Próximos" do Todoist: **data e tarefa**, agrup
 
 A lista mostra as atrasadas (com um botão pra mandar tudo pra hoje), os próximos 7 dias, mais tarde e sem data.
 
-Na barra, embaixo das abas, tem **Em andamento · Concluídas** (`c` alterna). Concluídas fica agrupada pelo dia em que você concluiu, com a hora, e em cima mostra quantas foram hoje, na semana, no mês e no total.
+Na barra, embaixo das abas, tem **Em andamento · Backlog · Concluídas** (`c` passa de uma pra outra).
 
-**Tags**: `#infra` no texto da tarefa nova vira tag, ou `t` numa tarefa pra editar. A tag `#bloqueado` (ou a tecla `b`) deixa a tarefa vermelha e já abre o campo do motivo. `m` escreve um motivo ou descrição, que aparece embaixo do título.
+**Backlog** é a visão do que você está fazendo de verdade, sem olhar data: **Fazendo agora**, **Bloqueadas**, **Em code review**, **Paradas** (começou e largou, com há quanto tempo) e **Não comecei**. `f` numa tarefa começa a fazer; `f` de novo para, e ela vai pra Paradas. `Shift+F` devolve pra Não comecei. Concluir tira do backlog. Na lista por data, a tarefa mostra o chip "▶ fazendo" ou "⏸ parada há 3 d".
+
+Concluídas fica agrupada pelo dia em que você concluiu, com a hora, e em cima mostra quantas foram hoje, na semana, no mês e no total.
+
+**Tags**: `#infra` no texto da tarefa nova vira tag, ou `t` numa tarefa pra editar. A tag `#bloqueado` (ou a tecla `b`) deixa a tarefa vermelha e já abre o campo do motivo. A tag `#review` (ou a tecla `r`) marca a tarefa como **em code review**: ela ganha a faixa e o chip na cor de atenção, aparece no grupo "Em code review" do Backlog e na contagem da barra. Se estiver bloqueada também, o vermelho ganha. `m` escreve um motivo ou descrição, que aparece embaixo do título.
 
 | Tecla (fora do campo) | Ação |
 | --- | --- |
@@ -108,13 +112,16 @@ Na barra, embaixo das abas, tem **Em andamento · Concluídas** (`c` alterna). C
 | `H` | mandar as atrasadas pra hoje |
 | `d`, depois `u` | apagar, desfazer |
 | `o` | abrir o link que estiver no título |
-| `c` | alternar Em andamento / Concluídas |
+| `c` | alternar Em andamento / Backlog / Concluídas |
+| `f` | começar a fazer / parar |
+| `Shift+F` | voltar pra "não comecei" |
 | `t` | editar as tags (`#a #b`) |
 | `b` | bloquear / desbloquear |
+| `r` | mandar pra code review / tirar |
 | `m` | motivo ou descrição |
 | `Esc` | voltar pros terminais |
 
-Pelo terminal: `aic add "pagar o boleto @sexta"`, `aic tasks`, `aic done <id>`.
+Pelo terminal: `aic add "pagar o boleto @sexta"` (`#review` e `#bloqueado` no texto também valem), `aic tasks`, `aic done <id>`.
 
 ## Notas
 
