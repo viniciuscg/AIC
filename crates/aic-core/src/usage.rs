@@ -480,6 +480,22 @@ impl Aggregator {
         &self.root
     }
 
+    /// Muda a janela (em dias, mínimo 1). Vale a partir da próxima varredura.
+    pub fn with_days(mut self, days: i64) -> Self {
+        self.days = days.max(1);
+        self
+    }
+
+    /// Contexto de cada chamada da janela (entrada + escrita + leitura de cache), sem ordem.
+    pub fn contexts(&self, today: NaiveDate) -> Vec<u64> {
+        let min = today - chrono::Duration::days(self.days - 1);
+        self.entries
+            .values()
+            .filter(|e| e.day >= min && e.day <= today)
+            .map(|e| e.tokens.input + e.tokens.cache_write + e.tokens.cache_read)
+            .collect()
+    }
+
     /// Lê o que há de novo nos transcripts modificados dentro da janela.
     pub fn scan(&mut self) -> ScanStats {
         let mut stats = ScanStats::default();
@@ -860,6 +876,175 @@ impl Report {
     }
 }
 
+// ─── Resumo (aic usage) ───────────────────────────────────────────────────────
+
+/// Modelo cuja fatia o `aic usage` destaca (o mais caro em uso).
+pub const WATCH_MODEL: &str = "claude-opus-4-8";
+
+/// Uma linha de grupo do resumo (modelo, sessão, projeto ou conta).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SummaryLine {
+    pub key: String,
+    /// Modelo legível (`Opus 5.5`) ou projeto (cwd), conforme o grupo.
+    pub detail: String,
+    pub calls: u64,
+    pub sessions: usize,
+    pub tokens: Tokens,
+    pub cost: f64,
+}
+
+/// Consumo de uma janela: o que o `aic usage` imprime (e devolve em `--json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Summary {
+    /// Conta (pasta de config do Claude) ou "todas".
+    pub label: String,
+    pub days: i64,
+    pub since: NaiveDate,
+    pub until: NaiveDate,
+    pub calls: u64,
+    pub sessions: usize,
+    pub tokens: Tokens,
+    /// Custo equivalente em API, USD.
+    pub cost: f64,
+    pub ctx_p50: u64,
+    pub ctx_p90: u64,
+    /// Fatia do `WATCH_MODEL`, em % das chamadas e do custo.
+    pub watch_calls_pct: f64,
+    pub watch_cost_pct: f64,
+    pub models: Vec<SummaryLine>,
+    /// As 5 sessões mais caras; `detail` = projeto.
+    pub top_sessions: Vec<SummaryLine>,
+    pub projects: Vec<SummaryLine>,
+    /// Modelos sem preço (tokens não entram no custo).
+    pub unpriced: Vec<(String, u64)>,
+}
+
+/// Percentil por posição (`p` em 0..=100) de uma lista ordenada.
+pub fn percentile(sorted: &[u64], p: u32) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let i = (sorted.len() * p as usize / 100).min(sorted.len() - 1);
+    sorted[i]
+}
+
+/// Junta os relatórios (uma conta cada) e os contextos por chamada num resumo da janela.
+pub fn summarize(label: &str, reports: &[&Report], contexts: &[u64], days: i64) -> Summary {
+    let days = days.max(1);
+    let until = reports
+        .iter()
+        .map(|r| r.today)
+        .max()
+        .unwrap_or_else(|| Local::now().date_naive());
+    let since = until - chrono::Duration::days(days - 1);
+    let rows: Vec<&Row> = reports
+        .iter()
+        .flat_map(|r| r.rows.iter())
+        .filter(|r| r.day >= since && r.day <= until)
+        .collect();
+
+    // agrupa somando; `sessions` conta sessões distintas no grupo
+    type Acc<'a> = HashMap<String, (SummaryLine, std::collections::HashSet<&'a str>)>;
+    fn put<'a>(acc: &mut Acc<'a>, key: &str, detail: &str, r: &'a Row) {
+        let (l, s) = acc.entry(key.to_string()).or_insert_with(|| {
+            (
+                SummaryLine {
+                    key: key.to_string(),
+                    detail: detail.to_string(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        });
+        l.calls += r.messages as u64;
+        l.tokens.add(&r.tokens);
+        l.cost += r.cost;
+        s.insert(&r.session);
+    }
+    fn done(acc: Acc) -> Vec<SummaryLine> {
+        let mut v: Vec<SummaryLine> = acc
+            .into_values()
+            .map(|(mut l, s)| {
+                l.sessions = s.len();
+                l
+            })
+            .collect();
+        v.sort_by(|a, b| {
+            b.cost
+                .total_cmp(&a.cost)
+                .then_with(|| b.tokens.total().cmp(&a.tokens.total()))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        v
+    }
+    let (mut models, mut sessions, mut projects): (Acc, Acc, Acc) = Default::default();
+    let mut all = SummaryLine::default();
+    let mut all_sessions = std::collections::HashSet::new();
+    // projeto da sessão = o da linha mais recente
+    let mut session_project: HashMap<&str, (i64, &str)> = HashMap::new();
+    for r in &rows {
+        put(
+            &mut models,
+            &normalize_model(&r.model),
+            &model_label(&r.model),
+            r,
+        );
+        put(&mut sessions, &r.session, "", r);
+        put(&mut projects, &r.project, "", r);
+        all.calls += r.messages as u64;
+        all.tokens.add(&r.tokens);
+        all.cost += r.cost;
+        all_sessions.insert(r.session.as_str());
+        let e = session_project.entry(&r.session).or_insert((i64::MIN, ""));
+        if r.last_ts_ms >= e.0 {
+            *e = (r.last_ts_ms, &r.project);
+        }
+    }
+    let models = done(models);
+    let mut top_sessions = done(sessions);
+    top_sessions.truncate(5);
+    for s in &mut top_sessions {
+        s.detail = session_project
+            .get(s.key.as_str())
+            .map(|p| p.1.to_string())
+            .unwrap_or_default();
+    }
+    let watch = models.iter().find(|m| m.key == WATCH_MODEL);
+    let pct = |part: f64, whole: f64| {
+        if whole > 0.0 {
+            part / whole * 100.0
+        } else {
+            0.0
+        }
+    };
+    let mut ctx = contexts.to_vec();
+    ctx.sort_unstable();
+    let mut unpriced: BTreeMap<String, u64> = BTreeMap::new();
+    for r in reports {
+        for (m, t) in &r.unpriced {
+            *unpriced.entry(m.clone()).or_default() += t;
+        }
+    }
+    Summary {
+        label: label.to_string(),
+        days,
+        since,
+        until,
+        calls: all.calls,
+        sessions: all_sessions.len(),
+        tokens: all.tokens,
+        cost: all.cost,
+        ctx_p50: percentile(&ctx, 50),
+        ctx_p90: percentile(&ctx, 90),
+        watch_calls_pct: pct(watch.map_or(0, |w| w.calls) as f64, all.calls as f64),
+        watch_cost_pct: pct(watch.map_or(0.0, |w| w.cost), all.cost),
+        models,
+        top_sessions,
+        projects: done(projects),
+        unpriced: unpriced.into_iter().collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1166,102 @@ mod tests {
         assert_eq!(model_label("claude-3-5-haiku-20241022"), "Haiku 3.5");
         assert!(model_rank("claude-fable-5-1") < model_rank("claude-opus-5-5"));
         assert!(model_rank("claude-sonnet-5") < model_rank("claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn resumo_soma_contas_e_destaca_opus_4_8() {
+        let (today, ts) = today_ts();
+        let (a, b) = (tmp(), tmp());
+        let proj = |d: &Path| {
+            let p = d.join("projects").join("-home-x-AIC");
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        // conta A: 2 chamadas no Opus 5.5 (uma repetida pelo streaming), 1 sintética
+        std::fs::write(
+            proj(&a).join("s1.jsonl"),
+            [
+                line(
+                    "m1",
+                    "r1",
+                    "claude-opus-5-5",
+                    &ts,
+                    "s1",
+                    "/x/AIC",
+                    usage(100, 0, 0, 0, 1),
+                ),
+                line(
+                    "m1",
+                    "r1",
+                    "claude-opus-5-5",
+                    &ts,
+                    "s1",
+                    "/x/AIC",
+                    usage(100, 0, 0, 0, 10),
+                ),
+                line(
+                    "m2",
+                    "r2",
+                    "claude-opus-5-5",
+                    &ts,
+                    "s1",
+                    "/x/AIC",
+                    usage(10, 1000, 0, 9000, 5),
+                ),
+                line(
+                    "m3",
+                    "r3",
+                    "<synthetic>",
+                    &ts,
+                    "s1",
+                    "/x/AIC",
+                    usage(1, 0, 0, 0, 1),
+                ),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        // conta B: 1 chamada no Opus 4.8
+        std::fs::write(
+            proj(&b).join("s2.jsonl"),
+            line(
+                "m9",
+                "r9",
+                "claude-opus-4-8",
+                &ts,
+                "s2",
+                "/x/API",
+                usage(1_000_000, 0, 0, 0, 0),
+            ),
+        )
+        .unwrap();
+        let scan = |d: &Path| {
+            let mut ag =
+                Aggregator::with_root(d.join("projects"), PriceTable::builtin()).with_days(7);
+            ag.scan();
+            (ag.report(today), ag.contexts(today))
+        };
+        let (ra, ca) = scan(&a);
+        let (rb, cb) = scan(&b);
+        let sa = summarize("a", &[&ra], &ca, 7);
+        assert_eq!(sa.calls, 2);
+        assert_eq!(sa.tokens.output, 15);
+        assert_eq!(sa.watch_calls_pct, 0.0);
+        assert_eq!(sa.top_sessions[0].detail, "/x/AIC");
+        let all: Vec<u64> = ca.iter().chain(&cb).copied().collect();
+        let s = summarize("todas", &[&ra, &rb], &all, 7);
+        assert_eq!(s.calls, 3);
+        assert_eq!(s.sessions, 2);
+        assert_eq!(s.models[0].key, WATCH_MODEL); // US$ 5 vem antes
+        assert!((s.watch_calls_pct - 100.0 / 3.0).abs() < 1e-9);
+        assert!(s.watch_cost_pct > 99.0);
+        assert_eq!(s.projects.len(), 2);
+        assert_eq!(s.ctx_p50, 10_010);
+        assert_eq!(s.ctx_p90, 1_000_000);
+        assert_eq!(percentile(&[], 50), 0);
+        for d in [a, b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

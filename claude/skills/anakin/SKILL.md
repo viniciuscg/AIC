@@ -14,7 +14,10 @@ aic ws ls                 # workspaces e nº de terminais
 aic sessions              # terminais abertos por workspace (id curto, tipo, nome, pasta)
 aic tasks [--all]         # tarefas abertas (id curto, data, título)
 aic repos                 # repos conhecidos (nome → pasta), para --repo
+aic usage [--days 30]     # consumo de tokens do Claude Code e custo equivalente em API
 ```
+
+`aic usage` responde "quanto gastei?", "o que mais consome?": chamadas, tokens (entrada, cache write/read, saída), custo por modelo, p50/p90 de contexto por chamada, % no Opus 4.8, top 5 sessões e top projetos. Várias contas: `--config-dir ~/.claude --config-dir ~/.claude-trabalho` (soma e separa por conta).
 
 Todos aceitam `--json` exceto `repos`. Olhe o estado antes de criar algo que talvez já exista.
 

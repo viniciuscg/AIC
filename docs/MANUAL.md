@@ -183,6 +183,7 @@ Um som só: a ignição de um sabre de luz, sintetizada pelo próprio app, quand
 - **Ctrl+B g**, Worktrees: ficam em `<repo>.worktrees/<branch>`. `n` cria, `Enter` abre uma sessão nele, `Delete` remove (a branch fica), `[ ]` troca de repo, `p` faz prune, `r` atualiza.
 - **Ctrl+B G**, Changes: arquivos mudados e diff do repo do terminal em foco. `j/k` escolhe, `s`/`u` faz stage/unstage (`Shift+S`/`Shift+U` em todos), `d` descarta, `o` abre um shell na pasta, `f` segue o terminal em foco, `r` atualiza; o commit sai da caixa no topo.
 - **Ctrl+B u**, Tokens: limites da conta, uso por sessão e histórico de custo.
+- **`aic usage`** (terminal): o mesmo histórico em texto, para um período (`--days N`, padrão 7). Mostra chamadas, sessões, tokens (entrada, cache write, cache read, saída), custo equivalente em API por modelo, p50/p90 do contexto por chamada, quanto foi no Opus 4.8 (em chamadas e em custo), as 5 sessões mais caras e os projetos. Lê `~/.claude/projects/**/*.jsonl`, conta cada resposta uma vez (`message.id` + `requestId`, fica o maior uso visto no streaming) e ignora as `<synthetic>`. Os preços são os da aba Tokens (e do `prices.toml`, se existir). Para várias contas, repita `--config-dir` (`aic usage --config-dir ~/.claude --config-dir ~/.claude-trabalho`): sai o total somado e uma linha por conta. `--json` devolve tudo, por conta e somado.
 - **Ctrl+B ,**, Config. **Ctrl+B /** vai direto pra busca: digite `fonte`, `som`, `prefixo`, `workspace 3`.
 
 ## Módulos
