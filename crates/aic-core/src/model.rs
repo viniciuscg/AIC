@@ -236,6 +236,16 @@ pub enum Stage {
     Todo,
 }
 
+/// Item de checklist dentro de uma tarefa.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Subtask {
+    /// `text` era o nome na v1.
+    #[serde(alias = "text")]
+    pub title: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
 /// Uma linha da lista de tarefas: título, data, tags e descrição. Não tem ligação com sessões.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
@@ -257,6 +267,9 @@ pub struct Task {
     /// Posição dentro do dia (`J`/`K` na aba Tarefas). Menor vem antes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rank: f64,
+    /// Checklist da tarefa (`s` na aba Tarefas, `aic sub`). Tarefas antigas vêm sem.
+    #[serde(default)]
+    pub subtasks: Vec<Subtask>,
     /// Desde quando estou fazendo agora (`f` na aba Tarefas). `None` = não está sendo feita.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing_since: Option<DateTime<Utc>>,
@@ -282,6 +295,7 @@ impl Task {
             tags: vec![],
             notes: String::new(),
             rank: 0.0,
+            subtasks: vec![],
             doing_since: None,
             paused_at: None,
             status: None,
@@ -343,6 +357,32 @@ impl Task {
 
     pub fn blocked(&self) -> bool {
         self.tags.iter().any(|t| t == TAG_BLOCKED)
+    }
+
+    /// Adiciona uma subtarefa no fim. Título vazio não entra. Devolve a posição (0-based).
+    pub fn add_subtask(&mut self, title: &str) -> Option<usize> {
+        let title = title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        self.subtasks.push(Subtask {
+            title: title.to_string(),
+            done: false,
+        });
+        Some(self.subtasks.len() - 1)
+    }
+
+    /// Marca/desmarca a subtarefa `i` (0-based). Devolve como ficou, ou `None` se não existe.
+    pub fn toggle_subtask(&mut self, i: usize) -> Option<bool> {
+        let s = self.subtasks.get_mut(i)?;
+        s.done = !s.done;
+        Some(s.done)
+    }
+
+    /// (concluídas, total) das subtarefas: o "2/5" da linha.
+    pub fn subtask_progress(&self) -> (usize, usize) {
+        let done = self.subtasks.iter().filter(|s| s.done).count();
+        (done, self.subtasks.len())
     }
 
     /// Em code review (`#review`, ou `r` na aba Tarefas).

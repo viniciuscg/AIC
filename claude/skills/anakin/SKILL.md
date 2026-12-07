@@ -31,10 +31,15 @@ aic ws go pess               # vai pro workspace (nome exato ou começo do nome)
 aic add 'comprar presente da Ana @sexta'
 aic add 'PR do cálculo de juros #review'   # já nasce em code review
 aic done 3f9a            # 4+ caracteres do id
+aic sub 3f9a 'rodar a migração'   # subtarefa (checklist) na tarefa 3f9a
+aic sub 3f9a                      # lista as subtarefas, numeradas a partir de 1
+aic sub done 3f9a 2               # conclui a subtarefa 2 (undo reabre, rm apaga)
 ```
 
 - Tarefa é só título e data: `@hoje` `@amanha` `@sexta` `@12/10` `@+3`. Sem `@`, fica sem data. `#tag` vira tag; duas são status: `#bloqueado` (vermelha, travada) e `#review` (em code review, esperando revisão). Não tem vínculo com sessão nem workspace.
-- Uma tarefa por chamada; título curto e acionável.
+- Uma tarefa por chamada; título curto e acionável. Passos de uma mesma entrega viram subtarefas (`aic sub`), não tarefas soltas.
+- `aic tasks --json` traz `subtasks: [{title, done}]` em cada tarefa.
+- Data sem ano (`@01/12`) fica no ano corrente mesmo se já passou; para outro ano, escreva `@01/12/27`.
 
 ## Sessões (terminais)
 

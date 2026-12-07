@@ -91,8 +91,10 @@ pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
         [d, m] => {
             let (d, m) = (d.parse().ok()?, m.parse().ok()?);
             let this_year = NaiveDate::from_ymd_opt(today.year(), m, d)?;
-            // 05/01 em dezembro = janeiro do ano que vem
-            Some(if this_year < today {
+            // Sem ano, fica no ano corrente mesmo se já passou (a tarefa nasce atrasada):
+            // `01/12` em 7/12 é 01/12 deste ano, não do próximo. A exceção é a virada:
+            // mais de meio ano pra trás só faz sentido como o ano que vem (05/01 em dezembro).
+            Some(if (today - this_year).num_days() > ROLLOVER_DAYS {
                 NaiveDate::from_ymd_opt(today.year() + 1, m, d)?
             } else {
                 this_year
@@ -108,6 +110,9 @@ pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
         _ => None,
     }
 }
+
+/// `dd/mm` sem ano que caiu mais que isso no passado vira o ano que vem.
+const ROLLOVER_DAYS: i64 = 183;
 
 /// Próximo `wd` a partir de amanhã (ou hoje, se `include_today`).
 fn next_weekday(today: NaiveDate, wd: Weekday, include_today: bool) -> NaiveDate {
@@ -192,7 +197,24 @@ mod tests {
             parse_date("20/10", t),
             NaiveDate::from_ymd_opt(2026, 10, 20)
         );
+        // já passou há pouco: fica neste ano (atrasada), não pula pro próximo
+        assert_eq!(parse_date("01/10", t), NaiveDate::from_ymd_opt(2026, 10, 1));
+        let dez = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        assert_eq!(
+            parse_date("01/12", dez),
+            NaiveDate::from_ymd_opt(2026, 12, 1)
+        );
+        // virada de ano: janeiro escrito em dezembro é o ano que vem
         assert_eq!(parse_date("05/01", t), NaiveDate::from_ymd_opt(2027, 1, 5));
+        assert_eq!(
+            parse_date("05/01", dez),
+            NaiveDate::from_ymd_opt(2027, 1, 5)
+        );
+        // com ano escrito, vale o que escreveu
+        assert_eq!(
+            parse_date("01/12/27", dez),
+            NaiveDate::from_ymd_opt(2027, 12, 1)
+        );
         assert_eq!(
             parse_date("2026-12-24", t),
             NaiveDate::from_ymd_opt(2026, 12, 24)

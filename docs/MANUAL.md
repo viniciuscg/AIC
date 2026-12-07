@@ -98,6 +98,10 @@ Concluídas fica agrupada pelo dia em que você concluiu, com a hora, e em cima 
 
 **Tags**: `#infra` no texto da tarefa nova vira tag, ou `t` numa tarefa pra editar. A tag `#bloqueado` (ou a tecla `b`) deixa a tarefa vermelha e já abre o campo do motivo. A tag `#review` (ou a tecla `r`) marca a tarefa como **em code review**: ela ganha a faixa e o chip na cor de atenção, aparece no grupo "Em code review" do Backlog e na contagem da barra. Se estiver bloqueada também, o vermelho ganha. `m` escreve um motivo ou descrição, que aparece embaixo do título.
 
+**Subtarefas**: uma tarefa pode ter um checklist. `s` (ou clicar no chip `⏵ 2/5` da linha, ou no `+ sub` que aparece ao passar o mouse) abre as subtarefas embaixo da tarefa, com checkbox e um campo pra criar mais (**Enter** cria e continua no campo; `Shift+S` vai direto pra ele). Com elas abertas, `j`/`k` anda também pelas subtarefas: `x` marca, `e` edita (apagar o texto apaga), `d` apaga. O contador fica verde quando todas estão feitas.
+
+**Datas sem ano** (`15/11`, `@01/12`) ficam no ano corrente, mesmo que já tenham passado: a tarefa nasce atrasada. A única exceção é a virada de ano: uma data mais de seis meses pra trás (janeiro escrito em dezembro) vai pro ano que vem. Pra outro ano, escreva: `01/12/27`.
+
 | Tecla (fora do campo) | Ação |
 | --- | --- |
 | `n` | escrever uma nova |
@@ -119,9 +123,10 @@ Concluídas fica agrupada pelo dia em que você concluiu, com a hora, e em cima 
 | `b` | bloquear / desbloquear |
 | `r` | mandar pra code review / tirar |
 | `m` | motivo ou descrição |
+| `s` / `Shift+S` | abrir/fechar as subtarefas / escrever uma nova |
 | `Esc` | voltar pros terminais |
 
-Pelo terminal: `aic add "pagar o boleto @sexta"` (`#review` e `#bloqueado` no texto também valem), `aic tasks`, `aic done <id>`.
+Pelo terminal: `aic add "pagar o boleto @sexta"` (`#review` e `#bloqueado` no texto também valem), `aic tasks`, `aic done <id>`, `aic sub <id> "título"` (cria subtarefa), `aic sub <id>` (lista), `aic sub done|undo|rm <id> <n>` (n começa em 1).
 
 ## Notas
 

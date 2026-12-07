@@ -4,10 +4,12 @@
 //! Tudo tem tecla (fora dos campos): `n` escreve, `h/l` escolhe o dia da nova, `j/k` anda, `J/K` sobe/desce
 //! no dia, `x` conclui, `e` edita, `< >` muda o dia, `1 2 3 0` hoje/amanhã/semana/sem data, `H` atrasadas pra
 //! hoje, `d` apaga, `u` desfaz, `o` abre o link, `c` alterna Em andamento / Backlog / Concluídas, `f` fazendo/parada, `F` volta pra não comecei, `t` tags, `b` bloqueia, `r` code review, `m` motivo
-//! ou descrição, `Esc` volta pros terminais. `#tag` no texto da tarefa nova também vira tag.
+//! ou descrição, `s` abre/fecha as subtarefas (`S` escreve uma nova), `Esc` volta pros terminais. `#tag` no texto da tarefa nova também vira tag.
 
 use aic_core::quickadd::{self, due_label, parse_date};
 use aic_core::{Id, Stage, TAG_BLOCKED, TAG_REVIEW, Task, parse_tags};
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use egui::{Align, Color32, FontId, Key, Layout, Modifiers, RichText, Sense, Stroke, TextEdit, Ui};
 
@@ -27,6 +29,17 @@ pub struct TasksState {
     pub selected: Option<Id>,
     pub focus_input: bool,
     pub editing: Option<(Id, Field, String)>,
+    /// Pede o foco pro campo de edição só no frame em que ele abre: pedir todo frame
+    /// roubava o foco do campo de tarefa nova (que parava de aceitar digitação).
+    edit_focus: bool,
+    /// Tarefas com as subtarefas abertas (`s` ou a seta na linha).
+    expanded: HashSet<Id>,
+    /// Subtarefa selecionada dentro de `selected` (só quando ela está aberta).
+    sub_sel: Option<usize>,
+    /// Texto do campo "nova subtarefa" de cada tarefa aberta.
+    sub_input: HashMap<Id, String>,
+    /// Põe o foco no campo de nova subtarefa desta tarefa (uma vez).
+    focus_sub: Option<Id>,
     /// Em andamento ou Concluídas (a segunda linha da barra).
     pub tab: Tab,
     scroll_to: Option<NaiveDate>,
@@ -41,6 +54,11 @@ impl Default for TasksState {
             selected: None,
             focus_input: false,
             editing: None,
+            edit_focus: false,
+            expanded: HashSet::new(),
+            sub_sel: None,
+            sub_input: HashMap::new(),
+            focus_sub: None,
             tab: Tab::Open,
             scroll_to: None,
             undo: None,
@@ -72,6 +90,7 @@ pub fn set_tab(st: &mut TasksState, tab: Tab) {
     if st.tab != tab {
         st.tab = tab;
         st.selected = None;
+        st.sub_sel = None;
         st.editing = None;
     }
 }
@@ -102,17 +121,19 @@ pub fn done_since(tasks: &[Task], since: NaiveDate) -> usize {
 }
 
 /// O que o campo de edição da linha está mexendo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Field {
     Title,
     Tags,
     Notes,
+    /// Título da subtarefa `n` (0-based).
+    Sub(usize),
 }
 
 impl Field {
     fn prefix(self) -> &'static str {
         match self {
-            Field::Title => "",
+            Field::Title | Field::Sub(_) => "",
             Field::Tags => "tags",
             Field::Notes => "motivo / descrição",
         }
@@ -121,6 +142,7 @@ impl Field {
     fn hint(self) -> &'static str {
         match self {
             Field::Title => "",
+            Field::Sub(_) => "Enter salva · Esc cancela · vazio apaga",
             Field::Tags => "#infra #bloqueado #review  (Enter salva · Esc cancela)",
             Field::Notes => "por que está bloqueada, ou o que é  (Enter salva · Esc cancela)",
         }
@@ -131,12 +153,53 @@ impl Field {
             Field::Title => t.title.clone(),
             Field::Tags => t.tags.iter().map(|g| format!("#{g} ")).collect(),
             Field::Notes => t.notes.trim().replace('\n', " "),
+            Field::Sub(i) => t
+                .subtasks
+                .get(i)
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
         }
     }
 }
 
 fn start_edit(st: &mut TasksState, t: &Task, f: Field) {
-    st.editing = Some((t.id, f, f.initial(t)));
+    begin_edit(st, t.id, f, f.initial(t));
+}
+
+fn begin_edit(st: &mut TasksState, id: Id, f: Field, text: String) {
+    st.editing = Some((id, f, text));
+    st.edit_focus = true;
+}
+
+/// Onde o cursor do teclado está: a tarefa, ou uma subtarefa dela.
+type Cursor = (Id, Option<usize>);
+
+/// A lista achatada vira cursores, com as subtarefas das tarefas abertas logo embaixo.
+fn cursors(ids: impl Iterator<Item = Id>, tasks: &[Task], expanded: &HashSet<Id>) -> Vec<Cursor> {
+    let mut out = Vec::new();
+    for id in ids {
+        out.push((id, None));
+        if expanded.contains(&id)
+            && let Some(t) = tasks.iter().find(|t| t.id == id)
+        {
+            out.extend((0..t.subtasks.len()).map(|i| (id, Some(i))));
+        }
+    }
+    out
+}
+
+/// `s`: abre/fecha as subtarefas. Abrir uma tarefa sem nenhuma já põe o cursor no campo.
+fn toggle_expanded(st: &mut TasksState, t: &Task) {
+    if st.expanded.remove(&t.id) {
+        if st.selected == Some(t.id) {
+            st.sub_sel = None;
+        }
+    } else {
+        st.expanded.insert(t.id);
+        if t.subtasks.is_empty() {
+            st.focus_sub = Some(t.id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -288,7 +351,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut st = std::mem::take(&mut app.tasks_ui);
 
     // Lista achatada, pra andar no teclado.
-    let order: Vec<Id> = match st.tab {
+    let ids: Vec<Id> = match st.tab {
         Tab::Open => groups(&app.tasks, today)
             .iter()
             .flat_map(|(_, v)| v.iter().map(|t| t.id))
@@ -302,6 +365,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .flat_map(|(_, v)| v.iter().map(|t| t.id))
             .collect(),
     };
+    let order = cursors(ids.into_iter(), &app.tasks, &st.expanded);
     if app.modal.is_none() && !ui.ctx().egui_wants_keyboard_input() && st.editing.is_none() {
         keys(app, ui, &mut st, &order, today);
     }
@@ -342,7 +406,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     app.tasks_ui = st;
 }
 
-fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveDate) {
+fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Cursor], today: NaiveDate) {
     let press = |k: Key| ui.input_mut(|i| crate::actions::consume_exact(i, Modifiers::NONE, k));
     let text = |c: &str| {
         ui.input_mut(|i| {
@@ -352,8 +416,10 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
             i.events.len() != before
         })
     };
-    let pos = st.selected.and_then(|s| order.iter().position(|i| *i == s));
-    let step = |d: i32| -> Option<Id> {
+    let pos = st
+        .selected
+        .and_then(|s| order.iter().position(|c| *c == (s, st.sub_sel)));
+    let step = |d: i32| -> Option<Cursor> {
         if order.is_empty() {
             return None;
         }
@@ -363,11 +429,13 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
         });
         Some(order[i as usize])
     };
-    if press(Key::J) || press(Key::ArrowDown) {
-        st.selected = step(1);
-    }
-    if press(Key::K) || press(Key::ArrowUp) {
-        st.selected = step(-1);
+    for (k1, k2, d) in [(Key::J, Key::ArrowDown, 1), (Key::K, Key::ArrowUp, -1)] {
+        if (press(k1) || press(k2))
+            && let Some((id, sub)) = step(d)
+        {
+            st.selected = Some(id);
+            st.sub_sel = sub;
+        }
     }
     if press(Key::N) || press(Key::A) {
         set_tab(st, Tab::Open);
@@ -409,23 +477,60 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
         app.set_view(View::Sessions);
         return;
     }
-    let Some(id) = st.selected.filter(|s| order.contains(s)) else {
+    let Some(id) = st.selected.filter(|s| order.iter().any(|c| c.0 == *s)) else {
         return;
     };
-    let next_after = pos.and_then(|p| order.get(p + 1).or(p.checked_sub(1).map(|q| &order[q])));
-    if press(Key::X) || press(Key::Space) {
+    // numa subtarefa: x marca, d apaga, e edita; o resto vale pra tarefa dela
+    if let Some(i) = st.sub_sel {
+        if press(Key::X) || press(Key::Space) {
+            app.update_task(id, |t| {
+                t.toggle_subtask(i);
+            });
+        }
+        if press(Key::D) || press(Key::Delete) {
+            remove_subtask(app, st, id, i);
+        }
+        if press(Key::E) || press(Key::Enter) {
+            let title = app
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.subtasks.get(i))
+                .map(|s| s.title.clone());
+            if let Some(title) = title {
+                begin_edit(st, id, Field::Sub(i), title);
+            }
+        }
+    }
+    // a próxima tarefa (pulando as subtarefas desta), pra onde o cursor vai quando ela sai da lista
+    let next_after = pos
+        .and_then(|p| {
+            order[p + 1..]
+                .iter()
+                .find(|c| c.0 != id && c.1.is_none())
+                .or_else(|| order[..p].iter().rev().find(|c| c.0 != id && c.1.is_none()))
+        })
+        .map(|c| c.0);
+    if st.sub_sel.is_none() && (press(Key::X) || press(Key::Space)) {
         // na subaba Concluídas, reabre
         app.update_task(id, |t| t.done = !t.done);
-        st.selected = next_after.copied();
+        st.selected = next_after;
     }
-    if press(Key::D) || press(Key::Delete) {
+    if st.sub_sel.is_none() && (press(Key::D) || press(Key::Delete)) {
         remove(app, st, id);
-        st.selected = next_after.copied();
+        st.selected = next_after;
     }
     let task = app.tasks.iter().find(|t| t.id == id).cloned();
     if let Some(t) = &task {
-        if press(Key::E) || press(Key::Enter) {
+        if st.sub_sel.is_none() && (press(Key::E) || press(Key::Enter)) {
             start_edit(st, t, Field::Title);
+        }
+        if text("S") {
+            st.expanded.insert(t.id);
+            st.focus_sub = Some(t.id);
+        }
+        if press(Key::S) {
+            toggle_expanded(st, t);
         }
         if press(Key::T) {
             start_edit(st, t, Field::Tags);
@@ -550,7 +655,21 @@ fn toggle_blocked(app: &mut App, st: &mut TasksState, t: &Task) {
     let mut on = false;
     app.update_task(t.id, |x| on = x.toggle_tag(TAG_BLOCKED));
     if on && t.notes.trim().is_empty() {
-        st.editing = Some((t.id, Field::Notes, String::new()));
+        begin_edit(st, t.id, Field::Notes, String::new());
+    }
+}
+
+/// Apaga a subtarefa `i` e ajeita o cursor.
+fn remove_subtask(app: &mut App, st: &mut TasksState, id: Id, i: usize) {
+    let mut left = 0;
+    app.update_task(id, |t| {
+        if i < t.subtasks.len() {
+            t.subtasks.remove(i);
+        }
+        left = t.subtasks.len();
+    });
+    if st.selected == Some(id) && st.sub_sel.is_some() {
+        st.sub_sel = (left > 0).then(|| i.min(left - 1));
     }
 }
 
@@ -932,6 +1051,7 @@ fn paint_chip(ui: &Ui, right: f32, cy: f32, text: &str, color: Color32, theme: &
     size.x
 }
 
+/// A linha da tarefa e, se estiver aberta, as subtarefas embaixo.
 fn row(
     app: &mut App,
     ui: &mut Ui,
@@ -941,14 +1061,173 @@ fn row(
     today: NaiveDate,
     theme: &Theme,
 ) {
-    let selected = st.selected == Some(t.id);
+    task_row(app, ui, st, t, group, today, theme);
+    if st.expanded.contains(&t.id) {
+        subtasks(app, ui, st, t, theme);
+    }
+}
+
+const SUB_H: f32 = 22.0;
+const SUB_INDENT: f32 = 26.0;
+const SUB_KEYS: &str = "x conclui · e edita · d apaga · j k anda · s fecha · S nova subtarefa";
+
+/// Checklist aberto embaixo da tarefa: uma linha por subtarefa e o campo de criar.
+fn subtasks(app: &mut App, ui: &mut Ui, st: &mut TasksState, t: &Task, theme: &Theme) {
+    let width = ui.available_width();
+    for (i, s) in t.subtasks.iter().enumerate() {
+        let selected = st.selected == Some(t.id) && st.sub_sel == Some(i);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, SUB_H), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Checkbox, true, &s.title));
+        if selected {
+            ui.painter().rect_filled(rect, theme.radius(), theme.bg3);
+            resp.scroll_to_me(None);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, theme.radius(), theme.bg2);
+        }
+        // guia vertical ligando à tarefa-mãe
+        let gx = rect.left() + 11.0;
+        ui.painter()
+            .vline(gx, rect.y_range(), Stroke::new(1.0, theme.border));
+        // checkbox quadrado
+        let center = egui::pos2(rect.left() + SUB_INDENT + 7.0, rect.center().y);
+        let hit = egui::Rect::from_center_size(center, egui::vec2(20.0, SUB_H));
+        let check = ui.interact(hit, ui.id().with(("sub-check", t.id, i)), Sense::click());
+        let r = egui::Rect::from_center_size(center, egui::vec2(11.0, 11.0));
+        let ring = if check.hovered() {
+            theme.accent_hi
+        } else {
+            theme.dim
+        };
+        ui.painter()
+            .rect_stroke(r, 2.0, Stroke::new(1.2, ring), egui::StrokeKind::Inside);
+        if s.done {
+            ui.painter().rect_filled(r.shrink(2.5), 1.0, theme.accent);
+        }
+        let tip = if s.done {
+            "Desmarcar (x)"
+        } else {
+            "Concluir (x)"
+        };
+        if check.on_hover_text(tip).clicked() {
+            app.update_task(t.id, |x| {
+                x.toggle_subtask(i);
+            });
+            st.selected = Some(t.id);
+            st.sub_sel = Some(i);
+        }
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(center.x + 12.0, rect.top()),
+            egui::pos2(rect.right() - 28.0, rect.bottom()),
+        );
+        let editing = matches!(&st.editing, Some((id, Field::Sub(j), _)) if *id == t.id && *j == i);
+        if editing {
+            edit(app, ui, st, t.id, Field::Sub(i), text_rect, theme);
+        } else {
+            let mut text =
+                RichText::new(&s.title).color(if s.done { theme.faint } else { theme.ink });
+            if s.done {
+                text = text.strikethrough();
+            }
+            let mut c = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(text_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            c.add(egui::Label::new(text).truncate().selectable(false));
+        }
+        // apagar, só quando o mouse está em cima
+        if resp.hovered() || selected {
+            let c = egui::pos2(rect.right() - 12.0, rect.center().y);
+            let hit = egui::Rect::from_center_size(c, egui::vec2(20.0, SUB_H));
+            let del = ui.interact(hit, ui.id().with(("sub-del", t.id, i)), Sense::click());
+            ui.painter().text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                super::widgets::I_CLOSE,
+                FontId::monospace(10.0),
+                if del.hovered() {
+                    theme.err
+                } else {
+                    theme.faint
+                },
+            );
+            if del.on_hover_text("Apagar a subtarefa (d)").clicked() {
+                remove_subtask(app, st, t.id, i);
+            }
+        }
+        if resp.clicked() {
+            st.selected = Some(t.id);
+            st.sub_sel = Some(i);
+        }
+        if resp.double_clicked() {
+            begin_edit(st, t.id, Field::Sub(i), s.title.clone());
+        }
+        resp.on_hover_text(format!("{}\n{SUB_KEYS}", s.title));
+    }
+
+    // campo de nova subtarefa: Enter cria e continua no campo
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, SUB_H + 4.0), Sense::hover());
+    ui.painter().vline(
+        rect.left() + 11.0,
+        rect.top()..=rect.center().y,
+        Stroke::new(1.0, theme.border),
+    );
+    let field = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + SUB_INDENT, rect.top() + 1.0),
+        egui::pos2(rect.right() - 8.0, rect.bottom() - 1.0),
+    );
+    let mut c = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(field)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let text = st.sub_input.entry(t.id).or_default();
+    let r = c.add(
+        TextEdit::singleline(text)
+            .id(egui::Id::new(("nova-subtarefa", t.id)))
+            .hint_text("+ subtarefa  (Enter cria · Esc sai)")
+            .desired_width(f32::INFINITY)
+            .margin(egui::vec2(6.0, 3.0)),
+    );
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Nova subtarefa"));
+    let r = r.on_hover_text("Nova subtarefa: Enter cria e continua no campo (S) · Esc sai");
+    if st.focus_sub == Some(t.id) {
+        st.focus_sub = None;
+        r.request_focus();
+    }
+    let enter = c.input(|i| i.key_pressed(Key::Enter));
+    if r.lost_focus() && enter {
+        let title = std::mem::take(text);
+        if !title.trim().is_empty() {
+            let mut added = None;
+            app.update_task(t.id, |x| added = x.add_subtask(&title));
+            if added.is_some() {
+                st.selected = Some(t.id);
+                st.sub_sel = None;
+            }
+        }
+        r.request_focus();
+    }
+    ui.add_space(4.0);
+}
+
+fn task_row(
+    app: &mut App,
+    ui: &mut Ui,
+    st: &mut TasksState,
+    t: &Task,
+    group: &Group,
+    today: NaiveDate,
+    theme: &Theme,
+) {
+    let selected = st.selected == Some(t.id) && st.sub_sel.is_none();
     let blocked = t.blocked() && !t.done;
     // bloqueada ganha: a cor de review só aparece quando não está bloqueada
     let review = t.in_review() && !t.done && !blocked;
     let editing = st
         .editing
         .as_ref()
-        .filter(|(id, _, _)| *id == t.id)
+        .filter(|(id, f, _)| *id == t.id && !matches!(f, Field::Sub(_)))
         .map(|(_, f, _)| *f);
     let notes = t.notes.trim();
     let show_notes = !notes.is_empty() && !t.done && editing != Some(Field::Notes);
@@ -1064,6 +1343,44 @@ fn row(
             && let Some(u) = first_url(&t.title)
         {
             let _ = open::that_detached(u);
+        }
+    }
+
+    // subtarefas: "⏵ 2/5" abre/fecha; sem nenhuma, um "+ sub" discreto quando passa o mouse
+    let open = st.expanded.contains(&t.id);
+    let (sub_done, sub_total) = t.subtask_progress();
+    let sub_chip = if sub_total > 0 {
+        let arrow = if open { "⏷" } else { "⏵" };
+        let color = if sub_done == sub_total {
+            theme.ok
+        } else {
+            theme.dim
+        };
+        Some((format!("{arrow} {sub_done}/{sub_total}"), color))
+    } else if !t.done && (resp.hovered() || selected || open) {
+        Some(("+ sub".to_string(), theme.faint))
+    } else {
+        None
+    };
+    if let Some((label, color)) = sub_chip
+        && title_right - rect.left() >= 160.0
+    {
+        let w = paint_chip(ui, title_right - 4.0, line.center().y, &label, color, theme);
+        let hit = egui::Rect::from_min_max(
+            egui::pos2(title_right - 4.0 - w, line.top()),
+            egui::pos2(title_right - 4.0, line.bottom()),
+        );
+        title_right -= w + 4.0;
+        let chip = ui.interact(hit, ui.id().with(("subs", t.id)), Sense::click());
+        let tip = if open {
+            "Fechar as subtarefas (s)"
+        } else {
+            "Abrir as subtarefas (s) · S escreve uma nova"
+        };
+        if chip.on_hover_text(tip).clicked() {
+            st.selected = Some(t.id);
+            st.sub_sel = None;
+            toggle_expanded(st, t);
         }
     }
 
@@ -1261,6 +1578,20 @@ fn row(
             toggle_review(app, t.id);
             ui.close();
         }
+        let sub_label = if st.expanded.contains(&t.id) {
+            "Fechar subtarefas  (s)"
+        } else {
+            "Subtarefas  (s)"
+        };
+        if ui.button(sub_label).clicked() {
+            toggle_expanded(st, t);
+            ui.close();
+        }
+        if ui.button("Nova subtarefa  (Shift+S)").clicked() {
+            st.expanded.insert(t.id);
+            st.focus_sub = Some(t.id);
+            ui.close();
+        }
         if ui.button("Motivo / descrição  (m)").clicked() {
             start_edit(st, t, Field::Notes);
             ui.close();
@@ -1298,15 +1629,20 @@ fn edit(
     }
     let r = c.add(
         TextEdit::singleline(text)
-            .id(egui::Id::new(("editar-tarefa", id, field as u8)))
+            .id(egui::Id::new(("editar-tarefa", id, field)))
             .hint_text(field.hint())
             .desired_width(f32::INFINITY),
     );
-    r.request_focus();
-    let (enter, esc) = c.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-    if esc {
+    // Foco só quando abre. Pedir todo frame roubava o foco de qualquer outro campo
+    // (o de tarefa nova parava de aceitar digitação enquanto uma edição estava aberta).
+    if std::mem::take(&mut st.edit_focus) {
+        r.request_focus();
+    }
+    let enter = c.input(|i| i.key_pressed(Key::Enter));
+    // Esc ou clicar fora cancela; Enter salva
+    if r.lost_focus() && !enter {
         st.editing = None;
-    } else if enter {
+    } else if r.lost_focus() && enter {
         let value = text.trim().to_string();
         match field {
             Field::Title if !value.is_empty() => app.update_task(id, |t| t.title = value),
@@ -1316,6 +1652,12 @@ fn edit(
                 app.update_task(id, |t| t.tags = tags);
             }
             Field::Notes => app.update_task(id, |t| t.notes = value),
+            Field::Sub(i) if value.is_empty() => remove_subtask(app, st, id, i),
+            Field::Sub(i) => app.update_task(id, |t| {
+                if let Some(s) = t.subtasks.get_mut(i) {
+                    s.title = value;
+                }
+            }),
         }
         st.editing = None;
     }
@@ -1459,6 +1801,34 @@ mod tests {
             .map(|t| t.title.as_str())
             .collect();
         assert_eq!(titles, ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn subtarefas_entram_no_cursor_so_quando_abertas() {
+        let mut a = task("a", None);
+        a.add_subtask("um");
+        a.add_subtask("dois");
+        let b = task("b", None);
+        let v = vec![a.clone(), b.clone()];
+        let ids = || v.iter().map(|t| t.id);
+        assert_eq!(
+            cursors(ids(), &v, &HashSet::new()),
+            [(a.id, None), (b.id, None)]
+        );
+        let open = HashSet::from([a.id, b.id]);
+        assert_eq!(
+            cursors(ids(), &v, &open),
+            [(a.id, None), (a.id, Some(0)), (a.id, Some(1)), (b.id, None)]
+        );
+        // abrir uma sem subtarefas já põe o foco no campo de criar
+        let mut st = TasksState::default();
+        toggle_expanded(&mut st, &b);
+        assert_eq!(st.focus_sub, Some(b.id));
+        toggle_expanded(&mut st, &a);
+        assert!(st.expanded.contains(&a.id));
+        toggle_expanded(&mut st, &a);
+        assert!(!st.expanded.contains(&a.id));
+        assert_eq!(a.subtask_progress(), (0, 2));
     }
 
     #[test]

@@ -288,6 +288,45 @@ mod tests {
     }
 
     #[test]
+    fn subtarefas_salvam_e_antigas_continuam_abrindo() {
+        let s = Store::open_in_memory().unwrap();
+        let mut t = Task::new("deploy");
+        t.add_subtask("migração");
+        t.add_subtask("  ");
+        t.add_subtask("smoke test");
+        t.toggle_subtask(0);
+        s.save_task(&t).unwrap();
+        let back = s.task(t.id).unwrap().unwrap();
+        assert_eq!(back.subtask_progress(), (1, 2));
+        assert_eq!(back.subtasks[1].title, "smoke test");
+        // sem o campo (v2 antes das subtarefas) e no formato da v1 (`text`)
+        let (a, b) = (Id::new_v4(), Id::new_v4());
+        for (id, extra) in [
+            (a, String::new()),
+            (
+                b,
+                r#","subtasks":[{"text":"velha","done":true}]"#.to_string(),
+            ),
+        ] {
+            s.conn
+                .execute(
+                    "INSERT INTO tasks (id, json, updated_at) VALUES (?1, ?2, '')",
+                    params![
+                        id.to_string(),
+                        format!(
+                            r#"{{"id":"{id}","title":"x"{extra},"created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}}"#
+                        )
+                    ],
+                )
+                .unwrap();
+        }
+        assert!(s.task(a).unwrap().unwrap().subtasks.is_empty());
+        let old = s.task(b).unwrap().unwrap();
+        assert_eq!(old.subtasks[0].title, "velha");
+        assert!(old.subtasks[0].done);
+    }
+
+    #[test]
     fn limpar_cache_mantem_tarefas() {
         let s = Store::open_in_memory().unwrap();
         let w = Workspace::new("Sprint");

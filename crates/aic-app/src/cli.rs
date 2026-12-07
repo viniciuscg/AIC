@@ -4,6 +4,7 @@
 //! aic add "pagar o boleto @sexta"               # nova tarefa
 //! aic tasks [--all] [--json]                    # lista tarefas
 //! aic done <id>                                 # conclui (prefixo do id serve)
+//! aic sub <id> ["título"] | done|undo|rm <id> <n> # subtarefas (n começa em 1)
 //! aic ws ls|new|go …                            # workspaces (new/go pedem ao app aberto)
 //! aic session [--repo r] [--ws w] [-- prompt]   # abre um Claude/shell no app aberto
 //! aic sessions | repos                          # o que está aberto / repos conhecidos
@@ -48,6 +49,10 @@ pub fn parse(args: Vec<String>) -> Cli {
         Some("done") => {
             let id = it.next().unwrap_or_default();
             Cli::Run(Box::new(move || done(&id)))
+        }
+        Some("sub" | "subs" | "subtarefa") => {
+            let rest: Vec<String> = it.collect();
+            Cli::Run(Box::new(move || sub(rest)))
         }
         Some("ws" | "workspace" | "workspaces") => {
             let rest: Vec<String> = it.collect();
@@ -102,6 +107,9 @@ Uso:
   aic add \"texto @amanhã\"                                cria tarefa (a data é opcional)
   aic tasks [--all] [--json]                             lista tarefas
   aic done <id>                                          conclui tarefa
+  aic sub <id>                                           lista as subtarefas (numeradas a partir de 1)
+  aic sub <id> \"título\"                                 cria subtarefa
+  aic sub done|undo|rm <id> <n>                          conclui / reabre / apaga a subtarefa n
   aic ws ls [--json]                                     lista workspaces
   aic ws new <nome> [--go]                               cria workspace (--go: vai pra ele)
   aic ws go <nome>                                       vai pro workspace
@@ -356,44 +364,127 @@ fn tasks(all: bool, json: bool) -> Result<()> {
             .map(|d| quickadd::due_label(d, today))
             .unwrap_or_default();
         let tags: String = t.tags.iter().map(|g| format!("  #{g}")).collect();
+        let subs = match t.subtask_progress() {
+            (_, 0) => String::new(),
+            (d, n) => format!("  [{d}/{n}]"),
+        };
         let notes = if t.notes.trim().is_empty() {
             String::new()
         } else {
             format!("  — {}", t.notes.trim().replace('\n', " "))
         };
         println!(
-            "{}  {} {:<12} {}{tags}{notes}",
+            "{}  {} {:<12} {}{subs}{tags}{notes}",
             &t.id.to_string()[..8],
             if t.done { "✓" } else { " " },
             due,
             t.title,
         );
+        print_subtasks(&t, &" ".repeat(25));
     }
     Ok(())
 }
 
-fn done(prefix: &str) -> Result<()> {
+/// A tarefa cujo id começa com `prefix` (4+ caracteres, sem ambiguidade).
+fn find_task(store: &Store, prefix: &str) -> Result<Task> {
     if prefix.len() < 4 {
         bail!("passe pelo menos 4 caracteres do id (veja `aic tasks`)");
     }
-    let store = store()?;
-    let matches: Vec<_> = store
+    let mut matches: Vec<Task> = store
         .tasks()?
         .into_iter()
         .filter(|t| t.id.to_string().starts_with(prefix))
         .collect();
-    match matches.as_slice() {
-        [t] => {
-            let mut t = t.clone();
-            t.done = true;
-            t.touch();
-            store.save_task(&t)?;
-            println!("✓ concluída: {}", t.title);
-            Ok(())
-        }
-        [] => bail!("nenhuma tarefa com id {prefix}…"),
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => bail!("nenhuma tarefa com id {prefix}…"),
         _ => bail!("mais de uma tarefa com id {prefix}…; use mais caracteres"),
     }
+}
+
+fn done(prefix: &str) -> Result<()> {
+    let store = store()?;
+    let mut t = find_task(&store, prefix)?;
+    t.done = true;
+    t.touch();
+    store.save_task(&t)?;
+    println!("✓ concluída: {}", t.title);
+    Ok(())
+}
+
+/// `[x] 1. título` por subtarefa, com o indent pedido.
+fn print_subtasks(t: &Task, indent: &str) {
+    for (i, s) in t.subtasks.iter().enumerate() {
+        println!(
+            "{indent}[{}] {}. {}",
+            if s.done { "x" } else { " " },
+            i + 1,
+            s.title
+        );
+    }
+}
+
+/// `aic sub <id> ["título"]` e `aic sub done|undo|rm <id> <n>`.
+fn sub(args: Vec<String>) -> Result<()> {
+    const USO: &str =
+        "uso: aic sub <id> [\"título\"]  |  aic sub done|undo|rm <id> <n>  (n começa em 1)";
+    let store = store()?;
+    let (action, rest) = match args.first().map(String::as_str) {
+        Some(a @ ("done" | "undo" | "rm")) => (Some(a), &args[1..]),
+        Some(_) => (None, &args[..]),
+        None => bail!(USO),
+    };
+    let Some(prefix) = rest.first() else {
+        bail!(USO);
+    };
+    let mut t = find_task(&store, prefix)?;
+    let short = &t.id.to_string()[..8];
+    let Some(action) = action else {
+        let title = rest[1..].join(" ");
+        if title.trim().is_empty() {
+            let (d, n) = t.subtask_progress();
+            println!("[{short}] {}  ({d}/{n})", t.title);
+            print_subtasks(&t, "  ");
+            return Ok(());
+        }
+        let i = t.add_subtask(&title).unwrap_or_default();
+        t.touch();
+        store.save_task(&t)?;
+        let (d, n) = t.subtask_progress();
+        println!("✓ subtarefa {} em [{short}] {}  ({d}/{n})", i + 1, t.title);
+        return Ok(());
+    };
+    let n: usize = rest
+        .get(1)
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| anyhow::anyhow!(USO))?;
+    let Some(s) = t.subtasks.get_mut(n - 1) else {
+        bail!(
+            "[{short}] tem {} subtarefa(s); não existe a {n}",
+            t.subtasks.len()
+        );
+    };
+    let title = s.title.clone();
+    let msg = match action {
+        "done" => {
+            s.done = true;
+            "concluída"
+        }
+        "undo" => {
+            s.done = false;
+            "reaberta"
+        }
+        _ => {
+            t.subtasks.remove(n - 1);
+            "apagada"
+        }
+    };
+    t.touch();
+    store.save_task(&t)?;
+    let (d, total) = t.subtask_progress();
+    println!("✓ subtarefa {msg}: {title}  ({d}/{total})");
+    Ok(())
 }
 
 /// Hook do Claude Code: nunca falha alto (não pode atrapalhar a sessão).
