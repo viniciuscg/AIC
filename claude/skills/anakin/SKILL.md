@@ -12,7 +12,7 @@ Tudo pelo binário `aic` (no PATH). Os comandos que mudam a tela (`ws new/go`, `
 ```bash
 aic ws ls                 # workspaces e nº de terminais
 aic sessions              # terminais abertos por workspace (id curto, tipo, nome, pasta)
-aic tasks [--all]         # tarefas abertas (id curto, data, título)
+aic tasks [--all]         # tarefas abertas em árvore: mãe e, embaixo (↳), as subtarefas, com status
 aic repos                 # repos conhecidos (nome → pasta), para --repo
 aic usage [--days 30]     # consumo de tokens do Claude Code e custo equivalente em API
 ```
@@ -34,14 +34,18 @@ aic ws go pess               # vai pro workspace (nome exato ou começo do nome)
 aic add 'comprar presente da Ana @sexta'
 aic add 'PR do cálculo de juros #review'   # já nasce em code review
 aic done 3f9a            # 4+ caracteres do id
-aic sub 3f9a 'rodar a migração'   # subtarefa (checklist) na tarefa 3f9a
-aic sub 3f9a                      # lista as subtarefas, numeradas a partir de 1
+aic add 'rodar a migração @amanha' --pai 3f9a   # subtarefa (tarefa filha) da 3f9a
+aic sub 3f9a 'rodar a migração'   # o mesmo que add --pai
+aic sub 3f9a                      # lista as subtarefas (n, id próprio, status)
 aic sub done 3f9a 2               # conclui a subtarefa 2 (undo reabre, rm apaga)
+aic done 7c1e                     # subtarefa tem id próprio: aic done nela também serve
 ```
 
 - Tarefa é só título e data: `@hoje` `@amanha` `@sexta` `@12/10` `@+3`. Sem `@`, fica sem data. `#tag` vira tag; duas são status: `#bloqueado` (vermelha, travada) e `#review` (em code review, esperando revisão). Não tem vínculo com sessão nem workspace.
-- Uma tarefa por chamada; título curto e acionável. Passos de uma mesma entrega viram subtarefas (`aic sub`), não tarefas soltas.
-- `aic tasks --json` traz `subtasks: [{title, done}]` em cada tarefa.
+- Uma tarefa por chamada; título curto e acionável. Passos de uma mesma entrega viram subtarefas (`aic add … --pai <id>`), não tarefas soltas.
+- Subtarefa é tarefa de verdade (data, tags, `#bloqueado`, `#review`), filha de outra; só um nível (filha não tem filha).
+- O status da mãe vem das filhas abertas: alguma fazendo → fazendo; todas bloqueadas → bloqueada (motivos das filhas); todas em review/bloqueadas → code review; alguma parada → parada; senão não comecei. Todas concluídas → `all_done`: a mãe não se conclui sozinha, pergunte se é pra rodar `aic done <mãe>`. `aic done` na mãe conclui as filhas abertas junto.
+- `aic tasks --json` traz em cada tarefa `parent` (id da mãe, só nas filhas), `status` (`todo`, `doing`, `paused`, `review`, `blocked`, `all_done`, `done`; na mãe, o derivado), `subtasks: [feitas, total]` na mãe, `blocked_reasons` e `reason` (motivo do bloqueio; `notes` é a descrição).
 - Data sem ano (`@01/12`) fica no ano corrente mesmo se já passou; para outro ano, escreva `@01/12/27`.
 
 ## Sessões (terminais)

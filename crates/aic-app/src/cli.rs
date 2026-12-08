@@ -1,10 +1,10 @@
 //! Subcomandos de linha de comando (rodam sem abrir janela):
 //!
 //! ```text
-//! aic add "pagar o boleto @sexta"               # nova tarefa
-//! aic tasks [--all] [--json]                    # lista tarefas
+//! aic add "pagar o boleto @sexta" [--pai <id>]  # nova tarefa (com --pai, subtarefa)
+//! aic tasks [--all] [--json]                    # lista tarefas, em árvore (mãe › filhas)
 //! aic done <id>                                 # conclui (prefixo do id serve)
-//! aic sub <id> ["título"] | done|undo|rm <id> <n> # subtarefas (n começa em 1)
+//! aic sub <id> ["título"] | done|undo|rm <id> <n> # subtarefas = tarefas filhas (n começa em 1)
 //! aic ws ls|new|go …                            # workspaces (new/go pedem ao app aberto)
 //! aic session [--repo r] [--ws w] [-- prompt]   # abre um Claude/shell no app aberto
 //! aic sessions | repos                          # o que está aberto / repos conhecidos
@@ -21,7 +21,9 @@ use aic_core::claude::StatusSnapshot;
 use aic_core::events::{self, HookEvent};
 use aic_core::inbox::{self, Command as Cmd};
 use aic_core::quickadd;
-use aic_core::{Config, Store, Task, paths};
+use aic_core::{
+    Config, Status, Store, Task, blocked_reasons, children_map, derived_status, paths, progress,
+};
 use anyhow::{Result, bail};
 use chrono::Local;
 
@@ -35,8 +37,9 @@ pub fn parse(args: Vec<String>) -> Cli {
     let first = it.next();
     match first.as_deref() {
         Some("add" | "a" | "t") => {
-            let rest: Vec<String> = it.collect();
-            Cli::Run(Box::new(move || add(&rest.join(" "))))
+            let mut rest: Vec<String> = it.collect();
+            let parent = take_opt(&mut rest, &["--pai", "--parent", "-p"]);
+            Cli::Run(Box::new(move || add(&rest.join(" "), parent.as_deref())))
         }
         Some("tasks" | "ls") => {
             let rest: Vec<String> = it.collect();
@@ -109,11 +112,11 @@ const HELP: &str = "aic (Anakin) — central de vibecode pessoal
 
 Uso:
   aic [--fresh]                                          abre o app
-  aic add \"texto @amanhã\"                                cria tarefa (a data é opcional)
-  aic tasks [--all] [--json]                             lista tarefas
-  aic done <id>                                          conclui tarefa
+  aic add \"texto @amanhã\" [--pai <id>]                  cria tarefa (a data é opcional; --pai: subtarefa)
+  aic tasks [--all] [--json]                             lista tarefas em árvore, com o status
+  aic done <id>                                          conclui tarefa (a mãe conclui as filhas abertas)
   aic sub <id>                                           lista as subtarefas (numeradas a partir de 1)
-  aic sub <id> \"título\"                                 cria subtarefa
+  aic sub <id> \"título\"                                 cria subtarefa (= aic add --pai <id>)
   aic sub done|undo|rm <id> <n>                          conclui / reabre / apaga a subtarefa n
   aic ws ls [--json]                                     lista workspaces
   aic ws new <nome> [--go]                               cria workspace (--go: vai pra ele)
@@ -328,11 +331,12 @@ fn store() -> Result<Store> {
     Store::open(&paths::db_path())
 }
 
-fn add(text: &str) -> Result<()> {
+fn add(text: &str, parent: Option<&str>) -> Result<()> {
     if text.trim().is_empty() {
-        bail!("uso: aic add \"texto da tarefa @data\"");
+        bail!("uso: aic add \"texto da tarefa @data\" [--pai <id>]");
     }
     let store = store()?;
+    let parent = parent.map(|p| find_mother(&store, p)).transpose()?;
     let parsed = quickadd::parse(text, Local::now().date_naive());
     if parsed.title.trim().is_empty() {
         bail!("a tarefa precisa de um título além da data");
@@ -340,56 +344,140 @@ fn add(text: &str) -> Result<()> {
     let mut task = Task::new(parsed.title);
     task.due = parsed.due;
     task.tags = parsed.tags;
+    if let Some(p) = &parent {
+        task.parent = Some(p.id);
+        task.rank = kids(&store, p.id)?.len() as f64;
+    }
     store.save_task(&task)?;
     let short = &task.id.to_string()[..8];
+    let what = match &parent {
+        Some(p) => format!("subtarefa de [{}] {}", &p.id.to_string()[..8], p.title),
+        None => "tarefa".to_string(),
+    };
     match task.due {
         Some(d) => println!(
-            "✓ tarefa criada [{short}]: {}  ({})",
+            "✓ {what} criada [{short}]: {}  ({})",
             task.title,
             quickadd::due_label(d, Local::now().date_naive())
         ),
-        None => println!("✓ tarefa criada [{short}]: {}", task.title),
+        None => println!("✓ {what} criada [{short}]: {}", task.title),
     }
     Ok(())
 }
 
+/// A mãe pra `--pai`/`aic sub`: só um nível, então uma filha não pode ser mãe.
+fn find_mother(store: &Store, prefix: &str) -> Result<Task> {
+    let p = find_task(store, prefix)?;
+    if let Some(gp) = p.parent {
+        bail!(
+            "[{}] já é subtarefa (de [{}]); subtarefa só tem um nível",
+            &p.id.to_string()[..8],
+            &gp.to_string()[..8]
+        );
+    }
+    Ok(p)
+}
+
+/// Filhas de `id`, na ordem.
+fn kids(store: &Store, id: aic_core::Id) -> Result<Vec<Task>> {
+    let all = store.tasks()?;
+    Ok(children_map(&all)
+        .remove(&id)
+        .unwrap_or_default()
+        .into_iter()
+        .cloned()
+        .collect())
+}
+
+/// Linha de uma tarefa no `aic tasks`: id, ✓, data, título, status, tags e motivo/descrição.
+fn task_line(t: &Task, kids: &[&Task], status: Status, indent: &str) -> String {
+    let today = Local::now().date_naive();
+    let due = t
+        .due
+        .map(|d| quickadd::due_label(d, today))
+        .unwrap_or_default();
+    let tags: String = t.tags.iter().map(|g| format!("  #{g}")).collect();
+    let subs = match progress(kids) {
+        (_, 0) => String::new(),
+        (d, n) => format!("  [{d}/{n}]"),
+    };
+    let st = match status {
+        Status::Todo | Status::Done => String::new(),
+        s => format!("  ({})", s.label()),
+    };
+    let reasons = blocked_reasons(t, kids);
+    let extra = if status == Status::Blocked && !reasons.is_empty() {
+        format!("  — motivo: {}", reasons.join("; "))
+    } else if !t.notes.trim().is_empty() {
+        format!("  — {}", t.notes.trim().replace('\n', " "))
+    } else {
+        String::new()
+    };
+    let width = 12usize.saturating_sub(indent.chars().count());
+    format!(
+        "{}  {indent}{} {:<width$} {}{subs}{st}{tags}{extra}",
+        &t.id.to_string()[..8],
+        if t.done { "✓" } else { " " },
+        due,
+        t.title,
+    )
+}
+
+/// Tarefa no `--json`: os campos dela, `parent` e o `status` (derivado das filhas, na mãe).
+#[derive(serde::Serialize)]
+struct TaskJson<'a> {
+    #[serde(flatten)]
+    task: &'a Task,
+    status: Status,
+    /// Na mãe: (concluídas, total) das filhas.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtasks: Option<(usize, usize)>,
+    /// Motivos de bloqueio (o da tarefa e, na mãe, os das filhas).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blocked_reasons: Vec<String>,
+}
+
 fn tasks(all: bool, json: bool) -> Result<()> {
     let store = store()?;
-    let mut list = store.tasks()?;
-    list.retain(|t| all || !t.done);
+    let list = store.tasks()?;
+    let kids_map = children_map(&list);
+    let ids: std::collections::HashSet<_> = list.iter().map(|t| t.id).collect();
+    let none: Vec<&Task> = Vec::new();
+    let mut roots: Vec<&Task> = list
+        .iter()
+        .filter(|t| t.parent.is_none_or(|p| !ids.contains(&p)))
+        .filter(|t| all || !t.done)
+        .collect();
     // com data primeiro, a mais próxima em cima
-    list.sort_by_key(|t| (t.done, t.due.is_none(), t.due, t.created_at));
+    roots.sort_by_key(|t| (t.done, t.due.is_none(), t.due, t.created_at));
+    // a árvore achatada: mãe, filhas (abertas; com --all, todas)
+    let mut tree: Vec<(&Task, Vec<&Task>, bool)> = Vec::new();
+    for t in roots {
+        let k = kids_map.get(&t.id).unwrap_or(&none);
+        tree.push((t, k.clone(), false));
+        for c in k.iter().filter(|c| all || !c.done || !t.done) {
+            tree.push((c, vec![], true));
+        }
+    }
     if json {
-        println!("{}", serde_json::to_string_pretty(&list)?);
+        let out: Vec<TaskJson> = tree
+            .iter()
+            .map(|(t, k, _)| TaskJson {
+                task: t,
+                status: derived_status(t, k),
+                subtasks: (!k.is_empty()).then(|| progress(k)),
+                blocked_reasons: blocked_reasons(t, k),
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
-    if list.is_empty() {
+    if tree.is_empty() {
         println!("nenhuma tarefa aberta. crie uma com: aic add \"...\"");
     }
-    let today = Local::now().date_naive();
-    for t in list {
-        let due = t
-            .due
-            .map(|d| quickadd::due_label(d, today))
-            .unwrap_or_default();
-        let tags: String = t.tags.iter().map(|g| format!("  #{g}")).collect();
-        let subs = match t.subtask_progress() {
-            (_, 0) => String::new(),
-            (d, n) => format!("  [{d}/{n}]"),
-        };
-        let notes = if t.notes.trim().is_empty() {
-            String::new()
-        } else {
-            format!("  — {}", t.notes.trim().replace('\n', " "))
-        };
-        println!(
-            "{}  {} {:<12} {}{subs}{tags}{notes}",
-            &t.id.to_string()[..8],
-            if t.done { "✓" } else { " " },
-            due,
-            t.title,
-        );
-        print_subtasks(&t, &" ".repeat(25));
+    for (t, k, child) in &tree {
+        let indent = if *child { "  ↳ " } else { "" };
+        println!("{}", task_line(t, k, derived_status(t, k), indent));
     }
     Ok(())
 }
@@ -411,29 +499,74 @@ fn find_task(store: &Store, prefix: &str) -> Result<Task> {
     }
 }
 
+/// Conclui; numa mãe, as filhas abertas vão junto (igual ao `x` na aba Tarefas).
 fn done(prefix: &str) -> Result<()> {
     let store = store()?;
     let mut t = find_task(&store, prefix)?;
-    t.done = true;
-    t.touch();
-    store.save_task(&t)?;
-    println!("✓ concluída: {}", t.title);
+    let open: Vec<Task> = kids(&store, t.id)?
+        .into_iter()
+        .filter(|k| !k.done)
+        .collect();
+    store.transaction(|s| {
+        t.done = true;
+        t.touch();
+        s.save_task(&t)?;
+        for mut k in open.clone() {
+            k.done = true;
+            k.touch();
+            s.save_task(&k)?;
+        }
+        Ok(())
+    })?;
+    if open.is_empty() {
+        println!("✓ concluída: {}", t.title);
+    } else {
+        println!(
+            "✓ concluída: {}  (e {} subtarefa(s) aberta(s))",
+            t.title,
+            open.len()
+        );
+    }
+    if let Some(p) = t.parent {
+        let siblings = kids(&store, p)?;
+        if siblings.iter().all(|k| k.done)
+            && let Some(m) = store.task(p)?.filter(|m| !m.done)
+        {
+            println!(
+                "  todas as subtarefas de [{}] {} estão feitas; conclua com: aic done {}",
+                &m.id.to_string()[..8],
+                m.title,
+                &m.id.to_string()[..8]
+            );
+        }
+    }
     Ok(())
 }
 
-/// `[x] 1. título` por subtarefa, com o indent pedido.
-fn print_subtasks(t: &Task, indent: &str) {
-    for (i, s) in t.subtasks.iter().enumerate() {
+/// `n. [x] [id] título (status)` por filha, com o indent pedido.
+fn print_kids(kids: &[Task], indent: &str) {
+    for (i, k) in kids.iter().enumerate() {
+        let st = match k.own_status() {
+            Status::Todo | Status::Done => String::new(),
+            s => format!("  ({})", s.label()),
+        };
+        let reason = if k.blocked() && !k.reason.trim().is_empty() {
+            format!("  — motivo: {}", k.reason.trim().replace('\n', " "))
+        } else {
+            String::new()
+        };
         println!(
-            "{indent}[{}] {}. {}",
-            if s.done { "x" } else { " " },
+            "{indent}{}. [{}] [{}] {}{st}{reason}",
             i + 1,
-            s.title
+            if k.done { "x" } else { " " },
+            &k.id.to_string()[..8],
+            k.title
         );
     }
 }
 
-/// `aic sub <id> ["título"]` e `aic sub done|undo|rm <id> <n>`.
+/// `aic sub <id> ["título"]` e `aic sub done|undo|rm <id> <n>`. Subtarefa é tarefa filha:
+/// tem id próprio, então `aic done <id da filha>` também serve.
 fn sub(args: Vec<String>) -> Result<()> {
     const USO: &str =
         "uso: aic sub <id> [\"título\"]  |  aic sub done|undo|rm <id> <n>  (n começa em 1)";
@@ -446,35 +579,36 @@ fn sub(args: Vec<String>) -> Result<()> {
     let Some(prefix) = rest.first() else {
         bail!(USO);
     };
-    let mut t = find_task(&store, prefix)?;
-    let short = &t.id.to_string()[..8];
     let Some(action) = action else {
         let title = rest[1..].join(" ");
         if title.trim().is_empty() {
-            let (d, n) = t.subtask_progress();
-            println!("[{short}] {}  ({d}/{n})", t.title);
-            print_subtasks(&t, "  ");
+            let t = find_mother(&store, prefix)?;
+            let k = kids(&store, t.id)?;
+            let refs: Vec<&Task> = k.iter().collect();
+            let (d, n) = progress(&refs);
+            let status = derived_status(&t, &refs);
+            println!(
+                "[{}] {}  ({d}/{n} · {})",
+                &t.id.to_string()[..8],
+                t.title,
+                status.label()
+            );
+            print_kids(&k, "  ");
             return Ok(());
         }
-        let i = t.add_subtask(&title).unwrap_or_default();
-        t.touch();
-        store.save_task(&t)?;
-        let (d, n) = t.subtask_progress();
-        println!("✓ subtarefa {} em [{short}] {}  ({d}/{n})", i + 1, t.title);
-        return Ok(());
+        return add(&title, Some(prefix));
     };
+    let t = find_mother(&store, prefix)?;
+    let short = &t.id.to_string()[..8];
+    let k = kids(&store, t.id)?;
     let n: usize = rest
         .get(1)
         .and_then(|n| n.parse().ok())
         .filter(|n| *n >= 1)
         .ok_or_else(|| anyhow::anyhow!(USO))?;
-    let Some(s) = t.subtasks.get_mut(n - 1) else {
-        bail!(
-            "[{short}] tem {} subtarefa(s); não existe a {n}",
-            t.subtasks.len()
-        );
+    let Some(mut s) = k.get(n - 1).cloned() else {
+        bail!("[{short}] tem {} subtarefa(s); não existe a {n}", k.len());
     };
-    let title = s.title.clone();
     let msg = match action {
         "done" => {
             s.done = true;
@@ -484,15 +618,18 @@ fn sub(args: Vec<String>) -> Result<()> {
             s.done = false;
             "reaberta"
         }
-        _ => {
-            t.subtasks.remove(n - 1);
-            "apagada"
-        }
+        _ => "apagada",
     };
-    t.touch();
-    store.save_task(&t)?;
-    let (d, total) = t.subtask_progress();
-    println!("✓ subtarefa {msg}: {title}  ({d}/{total})");
+    if action == "rm" {
+        store.delete_task(s.id)?;
+    } else {
+        s.touch();
+        store.save_task(&s)?;
+    }
+    let k = kids(&store, t.id)?;
+    let refs: Vec<&Task> = k.iter().collect();
+    let (d, total) = progress(&refs);
+    println!("✓ subtarefa {msg}: {}  ({d}/{total})", s.title);
     Ok(())
 }
 

@@ -3,11 +3,18 @@
 //!
 //! Tudo tem tecla (fora dos campos): `n` escreve, `h/l` escolhe o dia da nova, `j/k` anda, `J/K` sobe/desce
 //! no dia, `x` conclui, `e` edita, `< >` muda o dia, `1 2 3 0` hoje/amanhã/semana/sem data, `H` atrasadas pra
-//! hoje, `d` apaga, `u` desfaz, `o` abre o link, `c` alterna Em andamento / Backlog / Concluídas, `f` fazendo/parada, `F` volta pra não comecei, `t` tags, `b` bloqueia, `r` code review, `m` motivo
-//! ou descrição, `s` abre/fecha as subtarefas (`S` escreve uma nova), `Esc` volta pros terminais. `#tag` no texto da tarefa nova também vira tag.
+//! hoje, `d` apaga, `u` desfaz, `o` abre o link, `c` alterna Em andamento / Backlog / Concluídas, `f` fazendo/parada, `F` volta pra não comecei, `t` tags, `b` bloqueia (pede o motivo), `B` edita o motivo,
+//! `r` code review, `m` descrição, `s` abre/fecha as subtarefas (`S` escreve uma nova), `Esc` volta pros terminais. `#tag` no texto da tarefa nova também vira tag.
+//!
+//! Subtarefa é tarefa de verdade (`Task::parent`), com os mesmos atalhos. As listas mostram só as
+//! tarefas mães; as filhas aparecem embaixo quando a mãe está aberta. O status da mãe com filhas
+//! vem delas (`aic_core::derived_status`).
 
 use aic_core::quickadd::{self, due_label, parse_date};
-use aic_core::{Id, Stage, TAG_BLOCKED, TAG_REVIEW, Task, parse_tags};
+use aic_core::{
+    Id, Stage, Status, TAG_BLOCKED, TAG_REVIEW, Task, blocked_reasons, children_map,
+    derived_status, kids_summary, parse_tags, progress,
+};
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
@@ -32,18 +39,19 @@ pub struct TasksState {
     /// Pede o foco pro campo de edição só no frame em que ele abre: pedir todo frame
     /// roubava o foco do campo de tarefa nova (que parava de aceitar digitação).
     edit_focus: bool,
-    /// Tarefas com as subtarefas abertas (`s` ou a seta na linha).
+    /// Mães com as subtarefas abertas (`s` ou a seta na linha).
     expanded: HashSet<Id>,
-    /// Subtarefa selecionada dentro de `selected` (só quando ela está aberta).
-    sub_sel: Option<usize>,
-    /// Texto do campo "nova subtarefa" de cada tarefa aberta.
+    /// Texto do campo "nova subtarefa" de cada mãe aberta.
     sub_input: HashMap<Id, String>,
     /// Põe o foco no campo de nova subtarefa desta tarefa (uma vez).
     focus_sub: Option<Id>,
+    /// Mãe da tarefa selecionada (quando é uma filha), atualizada a cada frame.
+    selected_parent: Option<Id>,
     /// Em andamento ou Concluídas (a segunda linha da barra).
     pub tab: Tab,
     scroll_to: Option<NaiveDate>,
-    undo: Option<Task>,
+    /// O que o último `d` apagou (a tarefa e as filhas), pro `u`.
+    undo: Vec<Task>,
 }
 
 impl Default for TasksState {
@@ -56,12 +64,12 @@ impl Default for TasksState {
             editing: None,
             edit_focus: false,
             expanded: HashSet::new(),
-            sub_sel: None,
             sub_input: HashMap::new(),
             focus_sub: None,
+            selected_parent: None,
             tab: Tab::Open,
             scroll_to: None,
-            undo: None,
+            undo: Vec::new(),
         }
     }
 }
@@ -70,7 +78,7 @@ impl Default for TasksState {
 pub enum Tab {
     #[default]
     Open,
-    /// Fazendo agora · Bloqueadas · Paradas · Não comecei.
+    /// Fazendo agora · Não comecei · Paradas · Code review · Bloqueadas (só as mães).
     Backlog,
     Done,
 }
@@ -90,7 +98,6 @@ pub fn set_tab(st: &mut TasksState, tab: Tab) {
     if st.tab != tab {
         st.tab = tab;
         st.selected = None;
-        st.sub_sel = None;
         st.editing = None;
     }
 }
@@ -125,26 +132,28 @@ pub fn done_since(tasks: &[Task], since: NaiveDate) -> usize {
 pub enum Field {
     Title,
     Tags,
+    /// Descrição.
     Notes,
-    /// Título da subtarefa `n` (0-based).
-    Sub(usize),
+    /// Motivo do bloqueio.
+    Reason,
 }
 
 impl Field {
     fn prefix(self) -> &'static str {
         match self {
-            Field::Title | Field::Sub(_) => "",
+            Field::Title => "",
             Field::Tags => "tags",
-            Field::Notes => "motivo / descrição",
+            Field::Notes => "descrição",
+            Field::Reason => "motivo",
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
             Field::Title => "",
-            Field::Sub(_) => "Enter salva · Esc cancela · vazio apaga",
             Field::Tags => "#infra #bloqueado #review  (Enter salva · Esc cancela)",
-            Field::Notes => "por que está bloqueada, ou o que é  (Enter salva · Esc cancela)",
+            Field::Notes => "o que é, links, detalhes  (Enter salva · Esc cancela)",
+            Field::Reason => "por que está bloqueada  (Enter salva · Esc cancela)",
         }
     }
 
@@ -153,11 +162,7 @@ impl Field {
             Field::Title => t.title.clone(),
             Field::Tags => t.tags.iter().map(|g| format!("#{g} ")).collect(),
             Field::Notes => t.notes.trim().replace('\n', " "),
-            Field::Sub(i) => t
-                .subtasks
-                .get(i)
-                .map(|s| s.title.clone())
-                .unwrap_or_default(),
+            Field::Reason => t.reason.trim().replace('\n', " "),
         }
     }
 }
@@ -171,32 +176,60 @@ fn begin_edit(st: &mut TasksState, id: Id, f: Field, text: String) {
     st.edit_focus = true;
 }
 
-/// Onde o cursor do teclado está: a tarefa, ou uma subtarefa dela.
-type Cursor = (Id, Option<usize>);
+/// A tarefa é de primeiro nível? Filha cuja mãe sumiu também conta, pra não ficar invisível.
+fn is_root(t: &Task, ids: &HashSet<Id>) -> bool {
+    t.parent.is_none_or(|p| !ids.contains(&p))
+}
 
-/// A lista achatada vira cursores, com as subtarefas das tarefas abertas logo embaixo.
-fn cursors(ids: impl Iterator<Item = Id>, tasks: &[Task], expanded: &HashSet<Id>) -> Vec<Cursor> {
+/// Tarefas de primeiro nível (mães e tarefas sem filhas).
+pub fn roots(tasks: &[Task]) -> Vec<&Task> {
+    let ids: HashSet<Id> = tasks.iter().map(|t| t.id).collect();
+    tasks.iter().filter(|t| is_root(t, &ids)).collect()
+}
+
+/// Filhas de `id`, na ordem.
+fn kids_of(tasks: &[Task], id: Id) -> Vec<&Task> {
+    children_map(tasks).remove(&id).unwrap_or_default()
+}
+
+/// Status de cada mãe aberta (e de cada tarefa sem filhas), derivado das filhas.
+pub fn root_statuses(tasks: &[Task]) -> Vec<(&Task, Status)> {
+    let kids = children_map(tasks);
+    roots(tasks)
+        .into_iter()
+        .filter(|t| !t.done)
+        .map(|t| {
+            let k = kids.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
+            (t, derived_status(t, k))
+        })
+        .collect()
+}
+
+/// A lista achatada pro teclado: as mães e, das abertas, as filhas logo embaixo.
+fn cursors(ids: impl Iterator<Item = Id>, tasks: &[Task], expanded: &HashSet<Id>) -> Vec<Id> {
+    let kids = children_map(tasks);
     let mut out = Vec::new();
     for id in ids {
-        out.push((id, None));
+        out.push(id);
         if expanded.contains(&id)
-            && let Some(t) = tasks.iter().find(|t| t.id == id)
+            && let Some(k) = kids.get(&id)
         {
-            out.extend((0..t.subtasks.len()).map(|i| (id, Some(i))));
+            out.extend(k.iter().map(|t| t.id));
         }
     }
     out
 }
 
 /// `s`: abre/fecha as subtarefas. Abrir uma tarefa sem nenhuma já põe o cursor no campo.
-fn toggle_expanded(st: &mut TasksState, t: &Task) {
+fn toggle_expanded(st: &mut TasksState, t: &Task, has_kids: bool) {
     if st.expanded.remove(&t.id) {
-        if st.selected == Some(t.id) {
-            st.sub_sel = None;
+        // o cursor estava numa filha que sumiu: volta pra mãe
+        if st.selected.is_some_and(|s| s != t.id) && st.selected_parent == Some(t.id) {
+            st.selected = Some(t.id);
         }
     } else {
         st.expanded.insert(t.id);
-        if t.subtasks.is_empty() {
+        if !has_kids {
             st.focus_sub = Some(t.id);
         }
     }
@@ -210,44 +243,63 @@ pub enum Group {
     NoDate,
     /// Na subaba Concluídas: mostra a hora em que concluiu.
     Finished,
-    /// Na subaba Backlog. `None` = bloqueadas (que não estou fazendo).
-    Stage(Option<Stage>),
-    /// Na subaba Backlog: em code review (e não bloqueadas nem fazendo).
-    Review,
+    /// Filha, embaixo da mãe aberta.
+    Child,
+    /// Na subaba Backlog: uma seção por status (fazendo agora inclui as mães com tudo feito).
+    Status(Status),
 }
 
-/// Backlog: o que estou fazendo, o que travou, o que larguei e o que nem comecei.
-/// Grupos vazios não aparecem, menos o "Fazendo agora".
+/// Backlog: só as mães (e tarefas sem filhas), por status derivado, na ordem
+/// Fazendo agora · Não comecei · Paradas · Code review · Bloqueadas.
+/// Seções vazias não aparecem, menos o "Fazendo agora".
 pub fn backlog_groups(tasks: &[Task]) -> Vec<(Group, Vec<&Task>)> {
-    let open: Vec<&Task> = tasks.iter().filter(|t| !t.done).collect();
-    let pick = |f: &dyn Fn(&Task) -> bool| -> Vec<&Task> {
-        open.iter().copied().filter(|t| f(t)).collect()
+    let kids = children_map(tasks);
+    let none: Vec<&Task> = Vec::new();
+    let open = root_statuses(tasks);
+    let pick = |f: &dyn Fn(Status) -> bool| -> Vec<&Task> {
+        open.iter()
+            .filter(|(_, s)| f(*s))
+            .map(|(t, _)| *t)
+            .collect()
     };
-    let mut doing = pick(&|t| t.stage() == Stage::Doing);
-    doing.sort_by_key(|t| t.doing_since);
-    let mut blocked = pick(&|t| t.stage() != Stage::Doing && t.blocked());
-    blocked.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    let waiting = |t: &Task| t.blocked() || t.in_review();
-    let mut review = pick(&|t| t.stage() != Stage::Doing && !t.blocked() && t.in_review());
-    review.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    let mut paused = pick(&|t| t.stage() == Stage::Paused && !waiting(t));
-    paused.sort_by_key(|t| std::cmp::Reverse(t.paused_at));
-    let mut todo = pick(&|t| t.stage() == Stage::Todo && !waiting(t));
+    let k = |t: &Task| kids.get(&t.id).unwrap_or(&none);
+    // fazendo: as com tudo feito primeiro (só falta concluir), depois quem começou antes
+    let mut doing = pick(&|s| matches!(s, Status::Doing | Status::AllDone));
+    doing.sort_by_key(|t| {
+        let since = std::iter::once(*t)
+            .chain(k(t).iter().copied().filter(|c| !c.done))
+            .filter_map(|c| c.doing_since)
+            .min();
+        (since.is_some(), since)
+    });
+    let mut todo = pick(&|s| s == Status::Todo);
     todo.sort_by(|a, b| {
         // com data primeiro, depois sem data
         (a.due.is_none(), a.due, a.rank, a.created_at)
             .partial_cmp(&(b.due.is_none(), b.due, b.rank, b.created_at))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let mut out = vec![(Group::Stage(Some(Stage::Doing)), doing)];
-    for (g, v) in [
-        (Group::Stage(None), blocked),
-        (Group::Review, review),
-        (Group::Stage(Some(Stage::Paused)), paused),
-        (Group::Stage(Some(Stage::Todo)), todo),
+    let last_pause = |t: &Task| {
+        std::iter::once(t)
+            .chain(k(t).iter().copied())
+            .filter_map(|c| c.paused_at)
+            .max()
+    };
+    let mut paused = pick(&|s| s == Status::Paused);
+    paused.sort_by_key(|t| std::cmp::Reverse(last_pause(t)));
+    let mut review = pick(&|s| s == Status::Review);
+    review.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    let mut blocked = pick(&|s| s == Status::Blocked);
+    blocked.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    let mut out = vec![(Group::Status(Status::Doing), doing)];
+    for (s, v) in [
+        (Status::Todo, todo),
+        (Status::Paused, paused),
+        (Status::Review, review),
+        (Status::Blocked, blocked),
     ] {
         if !v.is_empty() {
-            out.push((g, v));
+            out.push((Group::Status(s), v));
         }
     }
     out
@@ -265,8 +317,9 @@ fn ago(at: DateTime<Utc>) -> String {
 }
 
 /// Grupos e suas tarefas abertas, na ordem da tela.
+/// Só as mães (e tarefas sem filhas); as filhas aparecem embaixo da mãe aberta.
 pub fn groups(tasks: &[Task], today: NaiveDate) -> Vec<(Group, Vec<&Task>)> {
-    let mut open: Vec<&Task> = tasks.iter().filter(|t| !t.done).collect();
+    let mut open: Vec<&Task> = roots(tasks).into_iter().filter(|t| !t.done).collect();
     open.sort_by(|a, b| {
         (a.due, a.rank, a.created_at)
             .partial_cmp(&(b.due, b.rank, b.created_at))
@@ -365,7 +418,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .flat_map(|(_, v)| v.iter().map(|t| t.id))
             .collect(),
     };
-    let order = cursors(ids.into_iter(), &app.tasks, &st.expanded);
+    // Concluídas é uma lista corrida (mães e filhas), sem abrir
+    let none = HashSet::new();
+    let expanded = if st.tab == Tab::Done {
+        &none
+    } else {
+        &st.expanded
+    };
+    let order = cursors(ids.into_iter(), &app.tasks, expanded);
+    st.selected_parent = st
+        .selected
+        .and_then(|s| app.tasks.iter().find(|t| t.id == s))
+        .and_then(|t| t.parent);
     if app.modal.is_none() && !ui.ctx().egui_wants_keyboard_input() && st.editing.is_none() {
         keys(app, ui, &mut st, &order, today);
     }
@@ -386,11 +450,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .show(&mut c, |ui| list(app, ui, &mut st, today, &theme));
         }
         Tab::Backlog => {
-            c.label(
-                RichText::new("f começa / para · F volta pra não comecei · b bloqueia · r code review · x conclui · c troca a subaba")
-                    .small()
-                    .color(theme.faint),
-            );
+            c.label(RichText::new(BACKLOG_KEYS).small().color(theme.faint));
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(&mut c, |ui| backlog_list(app, ui, &mut st, today, &theme));
@@ -406,7 +466,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     app.tasks_ui = st;
 }
 
-fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Cursor], today: NaiveDate) {
+const BACKLOG_KEYS: &str = "só as mães · s abre as subtarefas · S nova subtarefa · f começa / para · F não comecei · b bloqueia · B motivo · r code review · m descrição · x conclui · c troca a subaba";
+
+fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveDate) {
     let press = |k: Key| ui.input_mut(|i| crate::actions::consume_exact(i, Modifiers::NONE, k));
     let text = |c: &str| {
         ui.input_mut(|i| {
@@ -416,10 +478,8 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Cursor], today: Na
             i.events.len() != before
         })
     };
-    let pos = st
-        .selected
-        .and_then(|s| order.iter().position(|c| *c == (s, st.sub_sel)));
-    let step = |d: i32| -> Option<Cursor> {
+    let pos = st.selected.and_then(|s| order.iter().position(|c| *c == s));
+    let step = |d: i32| -> Option<Id> {
         if order.is_empty() {
             return None;
         }
@@ -431,10 +491,9 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Cursor], today: Na
     };
     for (k1, k2, d) in [(Key::J, Key::ArrowDown, 1), (Key::K, Key::ArrowUp, -1)] {
         if (press(k1) || press(k2))
-            && let Some((id, sub)) = step(d)
+            && let Some(id) = step(d)
         {
             st.selected = Some(id);
-            st.sub_sel = sub;
         }
     }
     if press(Key::N) || press(Key::A) {
@@ -467,96 +526,92 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Cursor], today: Na
     if text("H") {
         send_overdue_to_today(app, today);
     }
-    if press(Key::U)
-        && let Some(t) = st.undo.take()
-    {
-        app.toast(&format!("Voltou: {}", t.title), ToastKind::Ok);
-        app.save_task(t);
+    if press(Key::U) && !st.undo.is_empty() {
+        let back = std::mem::take(&mut st.undo);
+        app.toast(&format!("Voltou: {}", back[0].title), ToastKind::Ok);
+        for t in back {
+            app.save_task(t);
+        }
     }
     if press(Key::Escape) {
         app.set_view(View::Sessions);
         return;
     }
-    let Some(id) = st.selected.filter(|s| order.iter().any(|c| c.0 == *s)) else {
+    let Some(id) = st.selected.filter(|s| order.contains(s)) else {
         return;
     };
-    // numa subtarefa: x marca, d apaga, e edita; o resto vale pra tarefa dela
-    if let Some(i) = st.sub_sel {
-        if press(Key::X) || press(Key::Space) {
-            app.update_task(id, |t| {
-                t.toggle_subtask(i);
-            });
-        }
-        if press(Key::D) || press(Key::Delete) {
-            remove_subtask(app, st, id, i);
-        }
-        if press(Key::E) || press(Key::Enter) {
-            let title = app
-                .tasks
-                .iter()
-                .find(|t| t.id == id)
-                .and_then(|t| t.subtasks.get(i))
-                .map(|s| s.title.clone());
-            if let Some(title) = title {
-                begin_edit(st, id, Field::Sub(i), title);
-            }
-        }
-    }
-    // a próxima tarefa (pulando as subtarefas desta), pra onde o cursor vai quando ela sai da lista
+    let Some(t) = app.tasks.iter().find(|t| t.id == id).cloned() else {
+        return;
+    };
+    let has_kids = app.tasks.iter().any(|k| k.parent == Some(id));
+    // pra onde o cursor vai quando a tarefa sai da lista: a próxima que não é filha dela
     let next_after = pos
         .and_then(|p| {
+            let gone =
+                |c: &Id| *c == id || app.tasks.iter().any(|k| k.id == *c && k.parent == Some(id));
             order[p + 1..]
                 .iter()
-                .find(|c| c.0 != id && c.1.is_none())
-                .or_else(|| order[..p].iter().rev().find(|c| c.0 != id && c.1.is_none()))
+                .find(|c| !gone(c))
+                .or_else(|| order[..p].iter().rev().find(|c| !gone(c)))
         })
-        .map(|c| c.0);
-    if st.sub_sel.is_none() && (press(Key::X) || press(Key::Space)) {
-        // na subaba Concluídas, reabre
-        app.update_task(id, |t| t.done = !t.done);
-        st.selected = next_after;
+        .copied();
+    if press(Key::X) || press(Key::Space) {
+        conclude(app, id);
+        // filha concluída continua embaixo da mãe; a mãe (ou a reaberta) sai da lista
+        if t.parent.is_none() || st.tab == Tab::Done {
+            st.selected = next_after;
+        }
     }
-    if st.sub_sel.is_none() && (press(Key::D) || press(Key::Delete)) {
+    if press(Key::D) || press(Key::Delete) {
         remove(app, st, id);
         st.selected = next_after;
     }
-    let task = app.tasks.iter().find(|t| t.id == id).cloned();
-    if let Some(t) = &task {
-        if st.sub_sel.is_none() && (press(Key::E) || press(Key::Enter)) {
-            start_edit(st, t, Field::Title);
-        }
-        if text("S") {
-            st.expanded.insert(t.id);
-            st.focus_sub = Some(t.id);
-        }
-        if press(Key::S) {
-            toggle_expanded(st, t);
-        }
-        if press(Key::T) {
-            start_edit(st, t, Field::Tags);
-        }
-        if press(Key::M) {
-            start_edit(st, t, Field::Notes);
-        }
-        if press(Key::B) {
-            toggle_blocked(app, st, t);
-        }
-        if press(Key::R) {
-            toggle_review(app, t.id);
-        }
-        if !t.done && text("F") {
+    if press(Key::E) || press(Key::Enter) {
+        start_edit(st, &t, Field::Title);
+    }
+    // s / S numa filha valem pra mãe dela
+    let mother = t
+        .parent
+        .and_then(|p| app.tasks.iter().find(|m| m.id == p).cloned())
+        .unwrap_or_else(|| t.clone());
+    if text("S") && !mother.done {
+        st.expanded.insert(mother.id);
+        st.focus_sub = Some(mother.id);
+    }
+    if press(Key::S) && st.tab != Tab::Done {
+        let mother_kids = app.tasks.iter().any(|k| k.parent == Some(mother.id));
+        toggle_expanded(st, &mother, mother_kids);
+    }
+    if press(Key::T) {
+        start_edit(st, &t, Field::Tags);
+    }
+    if press(Key::M) {
+        start_edit(st, &t, Field::Notes);
+    }
+    if text("B") {
+        start_edit(st, &t, Field::Reason);
+    }
+    if press(Key::B) {
+        toggle_blocked(app, st, &t);
+    }
+    if press(Key::R) {
+        toggle_review(app, id);
+    }
+    if !t.done && text("F") {
+        if has_kids {
+            app.toast(
+                "A mãe segue as subtarefas: F numa subtarefa",
+                ToastKind::Info,
+            );
+        } else {
             app.update_task(id, |x| x.reset_stage());
         }
-        if !t.done && press(Key::F) {
-            toggle_doing(app, t.id);
-        }
+    }
+    if !t.done && press(Key::F) {
+        toggle_doing(app, st, id);
     }
     if press(Key::O)
-        && let Some(url) = app
-            .tasks
-            .iter()
-            .find(|t| t.id == id)
-            .and_then(|t| first_url(&t.title))
+        && let Some(url) = first_url(&t.title)
     {
         let _ = open::that_detached(url);
     }
@@ -590,7 +645,7 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Cursor], today: Na
     }
 }
 
-/// Para onde a tarefa anda dentro do dia.
+/// Para onde a tarefa anda dentro do dia (ou entre as irmãs).
 #[derive(Clone, Copy)]
 enum Move {
     Up,
@@ -599,13 +654,21 @@ enum Move {
     Bottom,
 }
 
-/// Nova ordem do dia com `id` movida (entre as abertas com o mesmo `due`).
-/// Devolve (id, rank) de todas do dia, ou nada se já está no lugar.
+/// Nova ordem com `id` movida: entre as irmãs (filha) ou entre as mães abertas do mesmo dia.
+/// Devolve (id, rank) de todas da vizinhança, ou nada se já está no lugar.
 fn reordered(tasks: &[Task], id: Id, mv: Move) -> Vec<(Id, f64)> {
-    let Some(due) = tasks.iter().find(|t| t.id == id).map(|t| t.due) else {
+    let Some(me) = tasks.iter().find(|t| t.id == id) else {
         return vec![];
     };
-    let mut day: Vec<&Task> = tasks.iter().filter(|t| !t.done && t.due == due).collect();
+    let ids: HashSet<Id> = tasks.iter().map(|t| t.id).collect();
+    let mut day: Vec<&Task> = if is_root(me, &ids) {
+        tasks
+            .iter()
+            .filter(|t| !t.done && t.due == me.due && is_root(t, &ids))
+            .collect()
+    } else {
+        tasks.iter().filter(|t| t.parent == me.parent).collect()
+    };
     day.sort_by(|a, b| {
         (a.rank, a.created_at)
             .partial_cmp(&(b.rank, b.created_at))
@@ -640,41 +703,131 @@ fn reorder(app: &mut App, id: Id, mv: Move) {
     }
 }
 
-/// `f`: começa a fazer ou para, com um aviso.
-fn toggle_doing(app: &mut App, id: Id) {
+/// O que o `f` numa mãe com filhas faz: se alguma filha está sendo feita, para todas;
+/// senão começa a primeira aberta que não está bloqueada nem em review.
+fn mother_doing_plan(kids: &[&Task]) -> MotherDoing {
+    let doing: Vec<Id> = kids
+        .iter()
+        .filter(|k| !k.done && k.doing_since.is_some())
+        .map(|k| k.id)
+        .collect();
+    if !doing.is_empty() {
+        return MotherDoing::Stop(doing);
+    }
+    kids.iter()
+        .find(|k| !k.done && matches!(k.own_status(), Status::Todo | Status::Paused))
+        .map_or(MotherDoing::Nothing, |k| MotherDoing::Start(k.id))
+}
+
+#[derive(Debug, PartialEq)]
+enum MotherDoing {
+    Stop(Vec<Id>),
+    Start(Id),
+    Nothing,
+}
+
+/// `f`: começa a fazer ou para, com um aviso. Numa mãe com filhas, age nas filhas.
+fn toggle_doing(app: &mut App, st: &mut TasksState, id: Id) {
+    let kids: Vec<Task> = kids_of(&app.tasks, id).into_iter().cloned().collect();
+    if !kids.is_empty() {
+        let refs: Vec<&Task> = kids.iter().collect();
+        match mother_doing_plan(&refs) {
+            MotherDoing::Stop(ids) => {
+                for k in &ids {
+                    app.update_task(*k, |x| x.pause());
+                }
+                app.toast(
+                    &format!("Parou {} subtarefa(s)", ids.len()),
+                    ToastKind::Info,
+                );
+            }
+            MotherDoing::Start(k) => {
+                app.update_task(k, |x| {
+                    x.toggle_doing();
+                });
+                st.expanded.insert(id);
+                st.selected = Some(k);
+                if let Some(t) = app.tasks.iter().find(|t| t.id == k) {
+                    app.toast(&format!("Fazendo agora: {}", t.title), ToastKind::Info);
+                }
+            }
+            MotherDoing::Nothing => app.toast(
+                "Nenhuma subtarefa pra começar (todas bloqueadas, em review ou feitas)",
+                ToastKind::Info,
+            ),
+        }
+        return;
+    }
+    let was_blocked = app.tasks.iter().any(|t| t.id == id && t.blocked());
     let mut on = false;
     app.update_task(id, |x| on = x.toggle_doing());
     if let Some(t) = app.tasks.iter().find(|t| t.id == id) {
-        let msg = if on { "Fazendo agora" } else { "Parada" };
+        let msg = match (on, was_blocked) {
+            (true, true) => "Desbloqueada e fazendo agora",
+            (true, false) => "Fazendo agora",
+            _ => "Parada",
+        };
         app.toast(&format!("{msg}: {}", t.title), ToastKind::Info);
     }
 }
 
-/// Liga/desliga o `bloqueado`. Ao bloquear sem motivo escrito, já abre o campo do motivo.
+/// Liga/desliga o bloqueio. Ao bloquear, abre o campo do motivo (com o motivo antigo, se tinha).
 fn toggle_blocked(app: &mut App, st: &mut TasksState, t: &Task) {
     let mut on = false;
-    app.update_task(t.id, |x| on = x.toggle_tag(TAG_BLOCKED));
-    if on && t.notes.trim().is_empty() {
-        begin_edit(st, t.id, Field::Notes, String::new());
+    app.update_task(t.id, |x| on = x.toggle_blocked());
+    if on {
+        begin_edit(st, t.id, Field::Reason, Field::Reason.initial(t));
     }
 }
 
-/// Apaga a subtarefa `i` e ajeita o cursor.
-fn remove_subtask(app: &mut App, st: &mut TasksState, id: Id, i: usize) {
-    let mut left = 0;
-    app.update_task(id, |t| {
-        if i < t.subtasks.len() {
-            t.subtasks.remove(i);
+/// `x`: conclui ou reabre. Concluir uma mãe conclui as filhas abertas junto.
+fn conclude(app: &mut App, id: Id) {
+    let Some(t) = app.tasks.iter().find(|t| t.id == id).cloned() else {
+        return;
+    };
+    let done = !t.done;
+    app.update_task(id, |x| x.done = done);
+    if done {
+        let open: Vec<Id> = kids_of(&app.tasks, id)
+            .into_iter()
+            .filter(|k| !k.done)
+            .map(|k| k.id)
+            .collect();
+        for k in &open {
+            app.update_task(*k, |x| x.done = true);
         }
-        left = t.subtasks.len();
-    });
-    if st.selected == Some(id) && st.sub_sel.is_some() {
-        st.sub_sel = (left > 0).then(|| i.min(left - 1));
+        if !open.is_empty() {
+            app.toast(
+                &format!(
+                    "Concluída com {} subtarefa(s) aberta(s): {}",
+                    open.len(),
+                    t.title
+                ),
+                ToastKind::Info,
+            );
+        }
+        // última filha: avisa que a mãe só falta concluir
+        if let Some(p) = t.parent {
+            let siblings = kids_of(&app.tasks, p);
+            if siblings.iter().all(|k| k.done)
+                && let Some(m) = app.tasks.iter().find(|m| m.id == p && !m.done)
+            {
+                let msg = format!("Tudo feito em {} · selecione e x conclui", m.title);
+                app.toast(&msg, ToastKind::Ok);
+            }
+        }
     }
 }
 
-/// Liga/desliga o `review` (code review), com um aviso.
+/// Liga/desliga o `review` (code review), com um aviso. Numa mãe com filhas o review é por filha.
 fn toggle_review(app: &mut App, id: Id) {
+    if app.tasks.iter().any(|k| k.parent == Some(id)) {
+        app.toast(
+            "A mãe segue as subtarefas: r numa subtarefa",
+            ToastKind::Info,
+        );
+        return;
+    }
     let mut on = false;
     app.update_task(id, |x| on = x.toggle_tag(TAG_REVIEW));
     if let Some(t) = app.tasks.iter().find(|t| t.id == id) {
@@ -707,12 +860,32 @@ fn shift(app: &mut App, id: Id, days: i64, today: NaiveDate) {
     });
 }
 
+/// Apaga a tarefa e as filhas dela (o `u` traz tudo de volta).
 fn remove(app: &mut App, st: &mut TasksState, id: Id) {
-    if let Some(t) = app.tasks.iter().find(|t| t.id == id).cloned() {
-        app.toast(&format!("Apagada: {} (u desfaz)", t.title), ToastKind::Info);
-        st.undo = Some(t);
+    let gone: Vec<Task> = app
+        .tasks
+        .iter()
+        .filter(|t| t.id == id || t.parent == Some(id))
+        .cloned()
+        .collect();
+    let Some(t) = gone.iter().find(|t| t.id == id) else {
+        return;
+    };
+    let extra = if gone.len() > 1 {
+        format!(" e {} subtarefa(s)", gone.len() - 1)
+    } else {
+        String::new()
+    };
+    app.toast(
+        &format!("Apagada: {}{extra} (u desfaz)", t.title),
+        ToastKind::Info,
+    );
+    for t in &gone {
+        app.delete_task(t.id);
     }
-    app.delete_task(id);
+    let mut gone = gone;
+    gone.sort_by_key(|t| t.id != id); // a mãe primeiro: o aviso do `u` fala dela
+    st.undo = gone;
 }
 
 /// Régua de duas semanas: clicar escolhe o dia da tarefa nova e rola até ele.
@@ -872,7 +1045,7 @@ fn list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme
             Group::Day(d) if *d == today => (day_title(*d, today), theme.accent_hi),
             Group::Day(d) => (day_title(*d, today), theme.ink),
             Group::Later => ("Mais tarde".to_string(), theme.dim),
-            Group::NoDate | Group::Finished | Group::Stage(_) | Group::Review => {
+            Group::NoDate | Group::Finished | Group::Status(_) | Group::Child => {
                 ("Sem data".to_string(), theme.dim)
             }
         };
@@ -930,10 +1103,10 @@ fn backlog_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDat
         .collect();
     for (group, tasks) in owned {
         let (title, color) = match group {
-            Group::Stage(Some(Stage::Doing)) => ("Fazendo agora", theme.accent_hi),
-            Group::Stage(None) => ("Bloqueadas", theme.err),
-            Group::Review => ("Em code review", theme.attention),
-            Group::Stage(Some(Stage::Paused)) => ("Paradas (comecei e larguei)", theme.warn),
+            Group::Status(Status::Doing) => ("Fazendo agora", theme.accent_hi),
+            Group::Status(Status::Blocked) => ("Bloqueadas", theme.err),
+            Group::Status(Status::Review) => ("Code review", theme.attention),
+            Group::Status(Status::Paused) => ("Paradas (comecei e larguei)", theme.warn),
             _ => ("Não comecei", theme.dim),
         };
         ui.add_space(8.0);
@@ -951,9 +1124,11 @@ fn backlog_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDat
         ui.add_space(4.0);
         if tasks.is_empty() {
             ui.label(
-                RichText::new("Nada agora. Selecione uma tarefa e aperte f pra começar.")
-                    .small()
-                    .color(theme.dim),
+                RichText::new(
+                    "Nada agora. Selecione uma tarefa (ou subtarefa) e aperte f pra começar.",
+                )
+                .small()
+                .color(theme.dim),
             );
         }
         for t in &tasks {
@@ -1022,7 +1197,7 @@ fn done_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, 
         );
         ui.add_space(4.0);
         for t in &tasks {
-            row(app, ui, st, t, &Group::Finished, today, theme);
+            task_row(app, ui, st, t, &[], &Group::Finished, today, theme);
         }
     }
     ui.add_space(24.0);
@@ -1030,7 +1205,7 @@ fn done_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, 
 
 const ROW_H: f32 = 26.0;
 const NOTE_H: f32 = 16.0;
-const ROW_KEYS: &str = "f começa/para · F não comecei · x conclui · e edita · t tags · b bloqueia · r code review · m motivo/descrição · J K sobe/desce no dia · Home End topo/fim do dia · < > muda o dia · 1 2 3 0 hoje/amanhã/semana/sem data · d apaga";
+const ROW_KEYS: &str = "f começa/para · F não comecei · x conclui · e edita · t tags · b bloqueia · B motivo · r code review · m descrição · s subtarefas · S nova subtarefa · J K sobe/desce · Home End topo/fim · < > muda o dia · 1 2 3 0 hoje/amanhã/semana/sem data · d apaga";
 
 /// Chip desenhado direto no painter, alinhado pela direita em `right`. Devolve a largura.
 fn paint_chip(ui: &Ui, right: f32, cy: f32, text: &str, color: Color32, theme: &Theme) -> f32 {
@@ -1051,7 +1226,8 @@ fn paint_chip(ui: &Ui, right: f32, cy: f32, text: &str, color: Color32, theme: &
     size.x
 }
 
-/// A linha da tarefa e, se estiver aberta, as subtarefas embaixo.
+/// A linha da mãe e, se estiver aberta, as filhas embaixo (cada uma uma linha de tarefa) e o
+/// campo de nova subtarefa.
 fn row(
     app: &mut App,
     ui: &mut Ui,
@@ -1061,111 +1237,33 @@ fn row(
     today: NaiveDate,
     theme: &Theme,
 ) {
-    task_row(app, ui, st, t, group, today, theme);
+    let kids: Vec<Task> = kids_of(&app.tasks, t.id).into_iter().cloned().collect();
+    task_row(app, ui, st, t, &kids, group, today, theme);
     if st.expanded.contains(&t.id) {
-        subtasks(app, ui, st, t, theme);
+        for k in &kids {
+            task_row(app, ui, st, k, &[], &Group::Child, today, theme);
+        }
+        if !t.done {
+            sub_composer(app, ui, st, t, kids.len(), today, theme);
+        }
+        ui.add_space(4.0);
     }
 }
 
 const SUB_H: f32 = 22.0;
 const SUB_INDENT: f32 = 26.0;
-const SUB_KEYS: &str = "x conclui · e edita · d apaga · j k anda · s fecha · S nova subtarefa";
 
-/// Checklist aberto embaixo da tarefa: uma linha por subtarefa e o campo de criar.
-fn subtasks(app: &mut App, ui: &mut Ui, st: &mut TasksState, t: &Task, theme: &Theme) {
+/// "+ subtarefa": Enter cria uma filha (aceita `@data` e `#tag`) e continua no campo.
+fn sub_composer(
+    app: &mut App,
+    ui: &mut Ui,
+    st: &mut TasksState,
+    t: &Task,
+    n_kids: usize,
+    today: NaiveDate,
+    theme: &Theme,
+) {
     let width = ui.available_width();
-    for (i, s) in t.subtasks.iter().enumerate() {
-        let selected = st.selected == Some(t.id) && st.sub_sel == Some(i);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, SUB_H), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Checkbox, true, &s.title));
-        if selected {
-            ui.painter().rect_filled(rect, theme.radius(), theme.bg3);
-            resp.scroll_to_me(None);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, theme.radius(), theme.bg2);
-        }
-        // guia vertical ligando à tarefa-mãe
-        let gx = rect.left() + 11.0;
-        ui.painter()
-            .vline(gx, rect.y_range(), Stroke::new(1.0, theme.border));
-        // checkbox quadrado
-        let center = egui::pos2(rect.left() + SUB_INDENT + 7.0, rect.center().y);
-        let hit = egui::Rect::from_center_size(center, egui::vec2(20.0, SUB_H));
-        let check = ui.interact(hit, ui.id().with(("sub-check", t.id, i)), Sense::click());
-        let r = egui::Rect::from_center_size(center, egui::vec2(11.0, 11.0));
-        let ring = if check.hovered() {
-            theme.accent_hi
-        } else {
-            theme.dim
-        };
-        ui.painter()
-            .rect_stroke(r, 2.0, Stroke::new(1.2, ring), egui::StrokeKind::Inside);
-        if s.done {
-            ui.painter().rect_filled(r.shrink(2.5), 1.0, theme.accent);
-        }
-        let tip = if s.done {
-            "Desmarcar (x)"
-        } else {
-            "Concluir (x)"
-        };
-        if check.on_hover_text(tip).clicked() {
-            app.update_task(t.id, |x| {
-                x.toggle_subtask(i);
-            });
-            st.selected = Some(t.id);
-            st.sub_sel = Some(i);
-        }
-        let text_rect = egui::Rect::from_min_max(
-            egui::pos2(center.x + 12.0, rect.top()),
-            egui::pos2(rect.right() - 28.0, rect.bottom()),
-        );
-        let editing = matches!(&st.editing, Some((id, Field::Sub(j), _)) if *id == t.id && *j == i);
-        if editing {
-            edit(app, ui, st, t.id, Field::Sub(i), text_rect, theme);
-        } else {
-            let mut text =
-                RichText::new(&s.title).color(if s.done { theme.faint } else { theme.ink });
-            if s.done {
-                text = text.strikethrough();
-            }
-            let mut c = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(text_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
-            c.add(egui::Label::new(text).truncate().selectable(false));
-        }
-        // apagar, só quando o mouse está em cima
-        if resp.hovered() || selected {
-            let c = egui::pos2(rect.right() - 12.0, rect.center().y);
-            let hit = egui::Rect::from_center_size(c, egui::vec2(20.0, SUB_H));
-            let del = ui.interact(hit, ui.id().with(("sub-del", t.id, i)), Sense::click());
-            ui.painter().text(
-                c,
-                egui::Align2::CENTER_CENTER,
-                super::widgets::I_CLOSE,
-                FontId::monospace(10.0),
-                if del.hovered() {
-                    theme.err
-                } else {
-                    theme.faint
-                },
-            );
-            if del.on_hover_text("Apagar a subtarefa (d)").clicked() {
-                remove_subtask(app, st, t.id, i);
-            }
-        }
-        if resp.clicked() {
-            st.selected = Some(t.id);
-            st.sub_sel = Some(i);
-        }
-        if resp.double_clicked() {
-            begin_edit(st, t.id, Field::Sub(i), s.title.clone());
-        }
-        resp.on_hover_text(format!("{}\n{SUB_KEYS}", s.title));
-    }
-
-    // campo de nova subtarefa: Enter cria e continua no campo
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, SUB_H + 4.0), Sense::hover());
     ui.painter().vline(
         rect.left() + 11.0,
@@ -1190,50 +1288,96 @@ fn subtasks(app: &mut App, ui: &mut Ui, st: &mut TasksState, t: &Task, theme: &T
             .margin(egui::vec2(6.0, 3.0)),
     );
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Nova subtarefa"));
-    let r = r.on_hover_text("Nova subtarefa: Enter cria e continua no campo (S) · Esc sai");
+    let r = r.on_hover_text(
+        "Nova subtarefa (S): Enter cria e continua no campo · @data e #tag valem · Esc sai",
+    );
     if st.focus_sub == Some(t.id) {
         st.focus_sub = None;
         r.request_focus();
     }
     let enter = c.input(|i| i.key_pressed(Key::Enter));
     if r.lost_focus() && enter {
-        let title = std::mem::take(text);
-        if !title.trim().is_empty() {
-            let mut added = None;
-            app.update_task(t.id, |x| added = x.add_subtask(&title));
-            if added.is_some() {
-                st.selected = Some(t.id);
-                st.sub_sel = None;
-            }
+        let parsed = quickadd::parse(&std::mem::take(text), today);
+        if !parsed.title.trim().is_empty() {
+            let mut k = Task::child_of(t.id, parsed.title.trim());
+            k.due = parsed.due;
+            k.tags = parsed.tags;
+            k.rank = n_kids as f64;
+            st.selected = Some(k.id);
+            app.save_task(k);
         }
         r.request_focus();
     }
-    ui.add_space(4.0);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn task_row(
     app: &mut App,
     ui: &mut Ui,
     st: &mut TasksState,
     t: &Task,
+    kids: &[Task],
     group: &Group,
     today: NaiveDate,
     theme: &Theme,
 ) {
-    let selected = st.selected == Some(t.id) && st.sub_sel.is_none();
-    let blocked = t.blocked() && !t.done;
+    let child = *group == Group::Child;
+    let kid_refs: Vec<&Task> = kids.iter().collect();
+    let has_kids = !kids.is_empty();
+    let status = derived_status(t, &kid_refs);
+    let selected = st.selected == Some(t.id);
+    let blocked = status == Status::Blocked;
     // bloqueada ganha: a cor de review só aparece quando não está bloqueada
-    let review = t.in_review() && !t.done && !blocked;
+    let review = status == Status::Review;
     let editing = st
         .editing
         .as_ref()
-        .filter(|(id, f, _)| *id == t.id && !matches!(f, Field::Sub(_)))
+        .filter(|(id, _, _)| *id == t.id)
         .map(|(_, f, _)| *f);
     let notes = t.notes.trim();
-    let show_notes = !notes.is_empty() && !t.done && editing != Some(Field::Notes);
-    let width = ui.available_width();
-    let height = ROW_H + if show_notes { NOTE_H } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    // segunda linha: resumo das filhas, motivo do bloqueio, ou a descrição
+    let second: Option<(String, Color32)> = if t.done {
+        None
+    } else {
+        let reasons = blocked_reasons(t, &kid_refs);
+        let mut parts: Vec<String> = Vec::new();
+        if has_kids {
+            let sum = kids_summary(&kid_refs);
+            if !sum.is_empty() {
+                parts.push(sum);
+            }
+        }
+        let show_reason = blocked || (t.blocked() && !t.reason.trim().is_empty());
+        if show_reason && editing != Some(Field::Reason) {
+            if reasons.is_empty() {
+                parts.push("bloqueada sem motivo · B escreve".into());
+            } else {
+                parts.push(format!("motivo: {}", reasons.join("; ")));
+            }
+        } else if !notes.is_empty() && editing != Some(Field::Notes) {
+            parts.push(notes.replace('\n', " "));
+        }
+        let color = if blocked {
+            theme.err.gamma_multiply(0.8)
+        } else {
+            theme.dim
+        };
+        (!parts.is_empty()).then(|| (parts.join(" — "), color))
+    };
+    let full_width = ui.available_width();
+    let indent = if child { SUB_INDENT } else { 0.0 };
+    let height = ROW_H + if second.is_some() { NOTE_H } else { 0.0 };
+    let (outer, resp) = ui.allocate_exact_size(egui::vec2(full_width, height), Sense::click());
+    if child {
+        // guia vertical ligando à mãe
+        ui.painter().vline(
+            outer.left() + 11.0,
+            outer.y_range(),
+            Stroke::new(1.0, theme.border),
+        );
+    }
+    let rect = egui::Rect::from_min_max(outer.min + egui::vec2(indent, 0.0), outer.max);
+    let width = rect.width();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &t.title));
     let line = egui::Rect::from_min_size(rect.min, egui::vec2(width, ROW_H));
     if selected {
@@ -1257,12 +1401,14 @@ fn task_row(
         );
     }
 
-    // o círculo de concluir
+    // o círculo de concluir (quadrado nas filhas)
     let center = line.left_center() + egui::vec2(11.0, 0.0);
     let hit = egui::Rect::from_center_size(center, egui::vec2(22.0, 26.0));
     let check = ui.interact(hit, ui.id().with(("check", t.id)), Sense::click());
     let ring = if check.hovered() {
         theme.accent_hi
+    } else if status == Status::AllDone {
+        theme.ok
     } else if blocked {
         theme.err
     } else if review {
@@ -1270,19 +1416,30 @@ fn task_row(
     } else {
         theme.dim
     };
-    ui.painter()
-        .circle_stroke(center, 6.0, Stroke::new(1.3, ring));
-    if t.done {
-        ui.painter().circle_filled(center, 4.0, theme.accent);
+    if child {
+        let r = egui::Rect::from_center_size(center, egui::vec2(11.0, 11.0));
+        ui.painter()
+            .rect_stroke(r, 2.0, Stroke::new(1.2, ring), egui::StrokeKind::Inside);
+        if t.done {
+            ui.painter().rect_filled(r.shrink(2.5), 1.0, theme.accent);
+        }
+    } else {
+        ui.painter()
+            .circle_stroke(center, 6.0, Stroke::new(1.3, ring));
+        if t.done {
+            ui.painter().circle_filled(center, 4.0, theme.accent);
+        }
     }
     let check_tip = if t.done {
         "Reabrir (x)"
+    } else if has_kids && status != Status::AllDone {
+        "Concluir (x) · conclui as subtarefas abertas junto"
     } else {
         "Concluir (x)"
     };
     if check.on_hover_text(check_tip).clicked() {
-        let done = !t.done;
-        app.update_task(t.id, |x| x.done = done);
+        conclude(app, t.id);
+        st.selected = Some(t.id);
     }
 
     // data à direita, quando o grupo não diz qual é
@@ -1346,10 +1503,13 @@ fn task_row(
         }
     }
 
-    // subtarefas: "⏵ 2/5" abre/fecha; sem nenhuma, um "+ sub" discreto quando passa o mouse
+    // filhas: "⏵ 2/6" abre/fecha; sem nenhuma, um "+ sub" discreto quando passa o mouse
     let open = st.expanded.contains(&t.id);
-    let (sub_done, sub_total) = t.subtask_progress();
-    let sub_chip = if sub_total > 0 {
+    let can_expand = !child && *group != Group::Finished;
+    let (sub_done, sub_total) = progress(&kid_refs);
+    let sub_chip = if !can_expand {
+        None
+    } else if sub_total > 0 {
         let arrow = if open { "⏷" } else { "⏵" };
         let color = if sub_done == sub_total {
             theme.ok
@@ -1379,16 +1539,37 @@ fn task_row(
         };
         if chip.on_hover_text(tip).clicked() {
             st.selected = Some(t.id);
-            st.sub_sel = None;
-            toggle_expanded(st, t);
+            toggle_expanded(st, t, has_kids);
         }
     }
 
-    // fazendo agora / parada há quanto tempo
+    // status: fazendo / parada há quanto tempo, tudo feito, e o derivado da mãe
     if !t.done {
-        let chip = match (t.doing_since, t.paused_at) {
-            (Some(at), _) => Some((format!("▶ fazendo · {}", ago(at)), theme.accent_hi)),
-            (None, Some(at)) => Some((format!("⏸ parada há {}", ago(at)), theme.warn)),
+        let since = std::iter::once(t)
+            .chain(kids.iter().filter(|k| !k.done))
+            .filter_map(|k| k.doing_since)
+            .min();
+        let paused = std::iter::once(t)
+            .chain(kids.iter())
+            .filter_map(|k| k.paused_at)
+            .max();
+        let chip = match status {
+            Status::AllDone => Some(("✓ tudo feito · x conclui".to_string(), theme.ok)),
+            Status::Doing => Some((
+                since.map_or("▶ fazendo".to_string(), |at| {
+                    format!("▶ fazendo · {}", ago(at))
+                }),
+                theme.accent_hi,
+            )),
+            Status::Paused => Some((
+                paused.map_or("⏸ parada".to_string(), |at| {
+                    format!("⏸ parada há {}", ago(at))
+                }),
+                theme.warn,
+            )),
+            // a mãe não tem a tag: o chip diz de onde veio
+            Status::Blocked if !t.blocked() => Some(("bloqueada".to_string(), theme.err)),
+            Status::Review if !t.in_review() => Some(("code review".to_string(), theme.attention)),
             _ => None,
         };
         if let Some((label, color)) = chip
@@ -1438,7 +1619,7 @@ fn task_row(
         egui::pos2(line.left() + 26.0, line.top()),
         egui::pos2(title_right - 4.0, line.bottom()),
     );
-    if let Some(f) = editing {
+    if let Some(f) = editing.filter(|f| matches!(f, Field::Title | Field::Tags)) {
         edit(app, ui, st, t.id, f, text_rect, theme);
     } else {
         let color: Color32 = if t.done {
@@ -1448,7 +1629,15 @@ fn task_row(
         } else {
             theme.ink
         };
-        let mut text = RichText::new(&t.title).color(color);
+        // nas Concluídas a filha diz de quem é
+        let title = match t.parent.filter(|_| *group == Group::Finished) {
+            Some(p) => match app.tasks.iter().find(|m| m.id == p) {
+                Some(m) => format!("{} › {}", m.title, t.title),
+                None => t.title.clone(),
+            },
+            None => t.title.clone(),
+        };
+        let mut text = RichText::new(title).color(color);
         if t.done {
             text = text.strikethrough();
         }
@@ -1460,29 +1649,22 @@ fn task_row(
         c.add(egui::Label::new(text).truncate().selectable(false));
     }
 
-    // motivo/descrição embaixo do título
-    if show_notes {
-        let r = egui::Rect::from_min_max(
-            egui::pos2(line.left() + 26.0, line.bottom() - 4.0),
-            egui::pos2(right, rect.bottom()),
-        );
-        let label = if blocked {
-            format!("motivo: {}", notes.replace('\n', " "))
-        } else {
-            notes.replace('\n', " ")
-        };
-        let color = if blocked {
-            theme.err.gamma_multiply(0.8)
-        } else {
-            theme.dim
-        };
+    // segunda linha: resumo das filhas / motivo / descrição, ou o campo de editar motivo/descrição
+    let second_rect = egui::Rect::from_min_max(
+        egui::pos2(line.left() + 26.0, line.bottom() - 4.0),
+        egui::pos2(right, rect.bottom().max(line.bottom() + NOTE_H - 4.0)),
+    );
+    if let Some(f) = editing.filter(|f| matches!(f, Field::Notes | Field::Reason)) {
+        // o campo vai na linha do título, que tem mais espaço
+        edit(app, ui, st, t.id, f, text_rect, theme);
+    } else if let Some((label, color)) = &second {
         let mut c = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(r)
+                .max_rect(second_rect)
                 .layout(Layout::left_to_right(Align::Min)),
         );
         c.add(
-            egui::Label::new(RichText::new(label).small().color(color))
+            egui::Label::new(RichText::new(label).small().color(*color))
                 .truncate()
                 .selectable(false),
         );
@@ -1494,15 +1676,14 @@ fn task_row(
     if resp.double_clicked() {
         start_edit(st, t, Field::Title);
     }
-    let tip = if notes.is_empty() {
-        format!("{}\n{ROW_KEYS}", t.title)
-    } else {
-        format!(
-            "{}\n\n{}\n\n{ROW_KEYS}",
-            t.title,
-            super::widgets::truncate(notes, 600)
-        )
-    };
+    let mut tip = t.title.clone();
+    if let Some((label, _)) = &second {
+        tip.push_str(&format!("\n\n{}", super::widgets::truncate(label, 600)));
+    }
+    if !notes.is_empty() && second.as_ref().is_none_or(|(l, _)| !l.contains(notes)) {
+        tip.push_str(&format!("\n\n{}", super::widgets::truncate(notes, 600)));
+    }
+    tip.push_str(&format!("\n\nstatus: {}\n{ROW_KEYS}", status.label()));
     let resp = resp.on_hover_text(tip);
     resp.context_menu(|ui| {
         for (label, due) in [
@@ -1530,16 +1711,23 @@ fn task_row(
         }
         ui.separator();
         if !t.done {
-            let label = if t.doing_since.is_some() {
+            let label = if has_kids {
+                match mother_doing_plan(&kid_refs) {
+                    MotherDoing::Stop(_) => "Parar as subtarefas  (f)",
+                    _ => "Começar a próxima subtarefa  (f)",
+                }
+            } else if t.doing_since.is_some() {
                 "Parar  (f)"
             } else {
                 "Começar a fazer  (f)"
             };
             if ui.button(label).clicked() {
-                toggle_doing(app, t.id);
+                toggle_doing(app, st, t.id);
                 ui.close();
             }
-            if t.stage() != Stage::Todo && ui.button("Voltar pra não comecei  (Shift+F)").clicked()
+            if !has_kids
+                && t.stage() != Stage::Todo
+                && ui.button("Voltar pra não comecei  (Shift+F)").clicked()
             {
                 app.update_task(t.id, |x| x.reset_stage());
                 ui.close();
@@ -1557,7 +1745,7 @@ fn task_row(
         let block_label = if t.blocked() {
             "Desbloquear  (b)"
         } else {
-            "Bloquear  (b)"
+            "Bloquear com motivo  (b)"
         };
         if ui
             .button(RichText::new(block_label).color(theme.err))
@@ -1566,41 +1754,52 @@ fn task_row(
             toggle_blocked(app, st, t);
             ui.close();
         }
-        let review_label = if t.in_review() {
-            "Tirar do code review  (r)"
-        } else {
-            "Mandar pra code review  (r)"
-        };
-        if ui
-            .button(RichText::new(review_label).color(theme.attention))
-            .clicked()
-        {
-            toggle_review(app, t.id);
+        if t.blocked() && ui.button("Motivo do bloqueio  (Shift+B)").clicked() {
+            start_edit(st, t, Field::Reason);
             ui.close();
         }
-        let sub_label = if st.expanded.contains(&t.id) {
-            "Fechar subtarefas  (s)"
-        } else {
-            "Subtarefas  (s)"
-        };
-        if ui.button(sub_label).clicked() {
-            toggle_expanded(st, t);
-            ui.close();
+        if !has_kids {
+            let review_label = if t.in_review() {
+                "Tirar do code review  (r)"
+            } else {
+                "Mandar pra code review  (r)"
+            };
+            if ui
+                .button(RichText::new(review_label).color(theme.attention))
+                .clicked()
+            {
+                toggle_review(app, t.id);
+                ui.close();
+            }
         }
-        if ui.button("Nova subtarefa  (Shift+S)").clicked() {
-            st.expanded.insert(t.id);
-            st.focus_sub = Some(t.id);
-            ui.close();
-        }
-        if ui.button("Motivo / descrição  (m)").clicked() {
+        if ui.button("Descrição  (m)").clicked() {
             start_edit(st, t, Field::Notes);
             ui.close();
         }
+        if !child && *group != Group::Finished {
+            ui.separator();
+            let sub_label = if st.expanded.contains(&t.id) {
+                "Fechar subtarefas  (s)"
+            } else {
+                "Subtarefas  (s)"
+            };
+            if ui.button(sub_label).clicked() {
+                toggle_expanded(st, t, has_kids);
+                ui.close();
+            }
+            if !t.done && ui.button("Nova subtarefa  (Shift+S)").clicked() {
+                st.expanded.insert(t.id);
+                st.focus_sub = Some(t.id);
+                ui.close();
+            }
+        }
         ui.separator();
-        if ui
-            .button(RichText::new("Apagar  (d)").color(theme.err))
-            .clicked()
-        {
+        let del = if has_kids {
+            "Apagar com as subtarefas  (d)"
+        } else {
+            "Apagar  (d)"
+        };
+        if ui.button(RichText::new(del).color(theme.err)).clicked() {
             remove(app, st, t.id);
             ui.close();
         }
@@ -1652,12 +1851,7 @@ fn edit(
                 app.update_task(id, |t| t.tags = tags);
             }
             Field::Notes => app.update_task(id, |t| t.notes = value),
-            Field::Sub(i) if value.is_empty() => remove_subtask(app, st, id, i),
-            Field::Sub(i) => app.update_task(id, |t| {
-                if let Some(s) = t.subtasks.get_mut(i) {
-                    s.title = value;
-                }
-            }),
+            Field::Reason => app.update_task(id, |t| t.reason = value),
         }
         st.editing = None;
     }
@@ -1710,24 +1904,85 @@ mod tests {
         assert!(a.toggle_doing());
         assert!(b.toggle_doing());
         assert!(!b.toggle_doing());
-        d.toggle_tag(TAG_BLOCKED);
+        d.toggle_blocked();
         let mut e = task("e", None);
         e.toggle_tag(TAG_REVIEW);
         let v = vec![a.clone(), b, c, d, e];
         let g = backlog_groups(&v);
         let names = |i: usize| g[i].1.iter().map(|t| t.title.as_str()).collect::<Vec<_>>();
-        assert_eq!(g[0].0, Group::Stage(Some(Stage::Doing)));
+        // Fazendo agora · Não comecei · Paradas · Code review · Bloqueadas
+        assert_eq!(g[0].0, Group::Status(Status::Doing));
         assert_eq!(names(0), ["a"]);
-        assert_eq!(g[1].0, Group::Stage(None));
-        assert_eq!(names(1), ["d"]);
-        assert_eq!(g[2].0, Group::Review);
-        assert_eq!(names(2), ["e"]);
-        assert_eq!(names(3), ["b"]);
-        assert_eq!(names(4), ["c"]);
+        assert_eq!(g[1].0, Group::Status(Status::Todo));
+        assert_eq!(names(1), ["c"]);
+        assert_eq!(g[2].0, Group::Status(Status::Paused));
+        assert_eq!(names(2), ["b"]);
+        assert_eq!(g[3].0, Group::Status(Status::Review));
+        assert_eq!(names(3), ["e"]);
+        assert_eq!(g[4].0, Group::Status(Status::Blocked));
+        assert_eq!(names(4), ["d"]);
         // concluir tira do backlog
         a.done = true;
         a.touch();
         assert_eq!(a.stage(), Stage::Todo);
+    }
+
+    /// Só as mães aparecem; a seção vem do status derivado das filhas.
+    #[test]
+    fn backlog_mostra_so_as_maes_pelo_status_das_filhas() {
+        let seguro = task("Seguro", Some(day(10)));
+        let mut wallet = Task::child_of(seguro.id, "Subir Pr Wallet");
+        wallet.toggle_blocked();
+        let mut app_ = Task::child_of(seguro.id, "Subir App");
+        app_.toggle_doing();
+        let motor = task("Motor", None);
+        let mut m1 = Task::child_of(motor.id, "Estudar v2");
+        m1.toggle_blocked();
+        let pronta = task("Pronta", None);
+        let mut p1 = Task::child_of(pronta.id, "única");
+        p1.done = true;
+        let v = vec![
+            seguro.clone(),
+            wallet,
+            app_,
+            motor.clone(),
+            m1,
+            pronta.clone(),
+            p1,
+        ];
+        let g = backlog_groups(&v);
+        let ids = |i: usize| g[i].1.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(g[0].0, Group::Status(Status::Doing));
+        // tudo feito fica em "fazendo agora", antes (só falta concluir)
+        assert_eq!(ids(0), [pronta.id, seguro.id]);
+        assert_eq!(g[1].0, Group::Status(Status::Blocked));
+        assert_eq!(ids(1), [motor.id]);
+        // na lista por dia, também só as mães
+        let day_ids: Vec<Id> = groups(&v, day(10))
+            .iter()
+            .flat_map(|(_, t)| t.iter().map(|t| t.id))
+            .collect();
+        assert_eq!(day_ids.len(), 3);
+        let st = root_statuses(&v);
+        assert_eq!(st.len(), 3);
+    }
+
+    #[test]
+    fn f_na_mae_para_as_filhas_ou_comeca_a_proxima() {
+        let p = task("p", None);
+        let mut a = Task::child_of(p.id, "a");
+        a.toggle_blocked();
+        let mut b = Task::child_of(p.id, "b");
+        b.toggle_tag(TAG_REVIEW);
+        let c = Task::child_of(p.id, "c");
+        assert_eq!(mother_doing_plan(&[&a, &b, &c]), MotherDoing::Start(c.id));
+        let mut c2 = c.clone();
+        c2.toggle_doing();
+        assert_eq!(
+            mother_doing_plan(&[&a, &b, &c2]),
+            MotherDoing::Stop(vec![c.id])
+        );
+        assert_eq!(mother_doing_plan(&[&a, &b]), MotherDoing::Nothing);
     }
 
     #[test]
@@ -1805,30 +2060,53 @@ mod tests {
 
     #[test]
     fn subtarefas_entram_no_cursor_so_quando_abertas() {
-        let mut a = task("a", None);
-        a.add_subtask("um");
-        a.add_subtask("dois");
+        let a = task("a", None);
+        let mut um = Task::child_of(a.id, "um");
+        um.rank = 0.0;
+        let mut dois = Task::child_of(a.id, "dois");
+        dois.rank = 1.0;
         let b = task("b", None);
-        let v = vec![a.clone(), b.clone()];
-        let ids = || v.iter().map(|t| t.id);
-        assert_eq!(
-            cursors(ids(), &v, &HashSet::new()),
-            [(a.id, None), (b.id, None)]
-        );
+        let v = vec![a.clone(), dois.clone(), um.clone(), b.clone()];
+        let ids = || [a.id, b.id].into_iter();
+        assert_eq!(cursors(ids(), &v, &HashSet::new()), [a.id, b.id]);
         let open = HashSet::from([a.id, b.id]);
-        assert_eq!(
-            cursors(ids(), &v, &open),
-            [(a.id, None), (a.id, Some(0)), (a.id, Some(1)), (b.id, None)]
-        );
+        assert_eq!(cursors(ids(), &v, &open), [a.id, um.id, dois.id, b.id]);
         // abrir uma sem subtarefas já põe o foco no campo de criar
         let mut st = TasksState::default();
-        toggle_expanded(&mut st, &b);
+        toggle_expanded(&mut st, &b, false);
         assert_eq!(st.focus_sub, Some(b.id));
-        toggle_expanded(&mut st, &a);
+        toggle_expanded(&mut st, &a, true);
         assert!(st.expanded.contains(&a.id));
-        toggle_expanded(&mut st, &a);
+        // fechar com o cursor numa filha devolve o cursor pra mãe
+        st.selected = Some(um.id);
+        st.selected_parent = Some(a.id);
+        toggle_expanded(&mut st, &a, true);
         assert!(!st.expanded.contains(&a.id));
-        assert_eq!(a.subtask_progress(), (0, 2));
+        assert_eq!(st.selected, Some(a.id));
+    }
+
+    #[test]
+    fn j_k_numa_filha_reordena_entre_as_irmas() {
+        let p = task("p", Some(day(10)));
+        let mut kids: Vec<Task> = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut k = Task::child_of(p.id, *n);
+                k.rank = i as f64;
+                k
+            })
+            .collect();
+        let mut v = vec![p.clone(), task("outra mãe", Some(day(10)))];
+        v.append(&mut kids);
+        let c = v[4].id;
+        let r = reordered(&v, c, Move::Top);
+        assert_eq!(r.len(), 3, "só as irmãs, sem as mães do dia");
+        for (id, rank) in r {
+            v.iter_mut().find(|t| t.id == id).unwrap().rank = rank;
+        }
+        let order: Vec<&str> = kids_of(&v, p.id).iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(order, ["c", "a", "b"]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ Use o que o usuário disser ("essa semana", "desde a última apresentação", "o
 ```bash
 aic tasks --all --json
 ```
-Pegue as concluídas com `done_at >= DESDE` e as abertas com `due`/`updated_at` no período ou tags como `bloqueado`. Título, `notes` e `tags` dão o tema; links de PR/Notion no título viram evidência.
+Pegue as concluídas com `done_at >= DESDE` e as abertas com `due`/`updated_at` no período ou tags como `bloqueado`. Título, `notes` (descrição), `reason` (motivo do bloqueio) e `tags` dão o tema; `parent` liga a subtarefa à mãe; links de PR/Notion no título viram evidência.
 
 **Notion (MCP)**
 - `notion-get-self` para saber quem é o usuário.

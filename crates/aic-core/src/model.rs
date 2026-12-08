@@ -1,5 +1,6 @@
 //! Tipos do domínio. Persistidos como JSON no SQLite (ver `store`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -236,7 +237,8 @@ pub enum Stage {
     Todo,
 }
 
-/// Item de checklist dentro de uma tarefa.
+/// Item de checklist da primeira versão das subtarefas (dentro do JSON da tarefa).
+/// Só é lido: o `Store` transforma cada um numa tarefa filha (`Task::parent`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Subtask {
     /// `text` era o nome na v1.
@@ -247,10 +249,14 @@ pub struct Subtask {
 }
 
 /// Uma linha da lista de tarefas: título, data, tags e descrição. Não tem ligação com sessões.
+/// Com `parent`, é subtarefa (filha) de outra tarefa; só um nível de profundidade.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
     pub id: Id,
     pub title: String,
+    /// Tarefa mãe. `None` = tarefa de primeiro nível.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Id>,
     #[serde(default)]
     pub due: Option<NaiveDate>,
     #[serde(default)]
@@ -261,14 +267,17 @@ pub struct Task {
     /// Tags, sem o `#`, em minúsculas (`bloqueado`, `infra`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// Descrição ou motivo do bloqueio (`m` na aba Tarefas).
+    /// Descrição (`m` na aba Tarefas).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// Posição dentro do dia (`J`/`K` na aba Tarefas). Menor vem antes.
+    /// Motivo do bloqueio (`b`/`B` na aba Tarefas). Só aparece enquanto está bloqueada.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// Posição dentro do dia, ou entre as irmãs (`J`/`K` na aba Tarefas). Menor vem antes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rank: f64,
-    /// Checklist da tarefa (`s` na aba Tarefas, `aic sub`). Tarefas antigas vêm sem.
-    #[serde(default)]
+    /// Checklist antigo: só é lido, pra virar tarefas filhas (ver `Store::open`).
+    #[serde(default, skip_serializing)]
     pub subtasks: Vec<Subtask>,
     /// Desde quando estou fazendo agora (`f` na aba Tarefas). `None` = não está sendo feita.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,11 +298,13 @@ impl Task {
         Self {
             id: new_id(),
             title: title.into(),
+            parent: None,
             due: None,
             done: false,
             done_at: None,
             tags: vec![],
             notes: String::new(),
+            reason: String::new(),
             rank: 0.0,
             subtasks: vec![],
             doing_since: None,
@@ -302,6 +313,13 @@ impl Task {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Nova subtarefa (filha) de `parent`.
+    pub fn child_of(parent: Id, title: impl Into<String>) -> Self {
+        let mut t = Self::new(title);
+        t.parent = Some(parent);
+        t
     }
 
     /// Marca a mudança; ao concluir guarda a hora, ao reabrir esquece.
@@ -320,7 +338,7 @@ impl Task {
         }
     }
 
-    /// Onde a tarefa está no backlog.
+    /// Onde a tarefa está no backlog (só o começar/parar, sem bloqueio nem review).
     pub fn stage(&self) -> Stage {
         if self.doing_since.is_some() {
             Stage::Doing
@@ -332,6 +350,7 @@ impl Task {
     }
 
     /// `f`: começa a fazer, ou para (e fica como parada). Devolve se ficou fazendo.
+    /// Começar tira o bloqueio: quem está fazendo não está travado.
     pub fn toggle_doing(&mut self) -> bool {
         let now = Utc::now();
         if self.doing_since.take().is_some() {
@@ -340,7 +359,15 @@ impl Task {
         } else {
             self.doing_since = Some(now);
             self.paused_at = None;
+            self.tags.retain(|t| t != TAG_BLOCKED);
             true
+        }
+    }
+
+    /// Para de fazer (fica parada). Não mexe se não estava fazendo.
+    pub fn pause(&mut self) {
+        if self.doing_since.take().is_some() {
+            self.paused_at = Some(Utc::now());
         }
     }
 
@@ -359,30 +386,14 @@ impl Task {
         self.tags.iter().any(|t| t == TAG_BLOCKED)
     }
 
-    /// Adiciona uma subtarefa no fim. Título vazio não entra. Devolve a posição (0-based).
-    pub fn add_subtask(&mut self, title: &str) -> Option<usize> {
-        let title = title.trim();
-        if title.is_empty() {
-            return None;
+    /// Liga/desliga o bloqueio. Bloquear para de fazer (fica parada). O motivo fica guardado
+    /// pra quando bloquear de novo. Devolve se ficou bloqueada.
+    pub fn toggle_blocked(&mut self) -> bool {
+        let on = self.toggle_tag(TAG_BLOCKED);
+        if on {
+            self.pause();
         }
-        self.subtasks.push(Subtask {
-            title: title.to_string(),
-            done: false,
-        });
-        Some(self.subtasks.len() - 1)
-    }
-
-    /// Marca/desmarca a subtarefa `i` (0-based). Devolve como ficou, ou `None` se não existe.
-    pub fn toggle_subtask(&mut self, i: usize) -> Option<bool> {
-        let s = self.subtasks.get_mut(i)?;
-        s.done = !s.done;
-        Some(s.done)
-    }
-
-    /// (concluídas, total) das subtarefas: o "2/5" da linha.
-    pub fn subtask_progress(&self) -> (usize, usize) {
-        let done = self.subtasks.iter().filter(|s| s.done).count();
-        (done, self.subtasks.len())
+        on
     }
 
     /// Em code review (`#review`, ou `r` na aba Tarefas).
@@ -402,12 +413,173 @@ impl Task {
         }
     }
 
-    /// Tarefa salva pela v1: `Done`/`Archived` viram concluída.
+    /// Status desta tarefa sozinha, sem olhar as filhas.
+    pub fn own_status(&self) -> Status {
+        if self.done {
+            Status::Done
+        } else if self.doing_since.is_some() {
+            Status::Doing
+        } else if self.blocked() {
+            Status::Blocked
+        } else if self.in_review() {
+            Status::Review
+        } else if self.paused_at.is_some() {
+            Status::Paused
+        } else {
+            Status::Todo
+        }
+    }
+
+    /// Ajustes ao carregar tarefas gravadas por versões antigas:
+    /// - v1: `Done`/`Archived` viram concluída;
+    /// - bloqueada sem `reason`: o motivo estava em `notes` (o campo era "motivo / descrição").
     pub fn migrate(&mut self) {
         if matches!(self.status.take().as_deref(), Some("Done" | "Archived")) {
             self.done = true;
         }
+        if self.blocked() && self.reason.trim().is_empty() && !self.notes.trim().is_empty() {
+            self.reason = std::mem::take(&mut self.notes);
+        }
     }
+}
+
+/// Status de uma tarefa no backlog. Numa mãe com filhas, vem das filhas (`derived_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Não comecei.
+    Todo,
+    /// Fazendo agora.
+    Doing,
+    /// Comecei e larguei.
+    Paused,
+    /// Em code review.
+    Review,
+    /// Bloqueada (com motivo).
+    Blocked,
+    /// Mãe com todas as filhas concluídas, mas ela mesma ainda aberta: falta só concluir.
+    AllDone,
+    Done,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Todo => "não comecei",
+            Status::Doing => "fazendo agora",
+            Status::Paused => "parada",
+            Status::Review => "code review",
+            Status::Blocked => "bloqueada",
+            Status::AllDone => "tudo feito",
+            Status::Done => "concluída",
+        }
+    }
+}
+
+/// Status da mãe a partir das filhas (`kids`, concluídas ou não). Sem filhas, é o dela.
+///
+/// 1. concluída é concluída; bloqueada à mão (`b` na mãe) prevalece;
+/// 2. todas as filhas concluídas → `AllDone` (a mãe não se conclui sozinha);
+/// 3. alguma filha aberta fazendo → fazendo;
+/// 4. todas as abertas bloqueadas → bloqueada;
+/// 5. todas as abertas em review ou bloqueadas (ao menos uma em review) → code review;
+/// 6. alguma parada → parada; senão não comecei.
+pub fn derived_status(parent: &Task, kids: &[&Task]) -> Status {
+    if parent.done {
+        return Status::Done;
+    }
+    if parent.blocked() {
+        return Status::Blocked;
+    }
+    if kids.is_empty() {
+        return parent.own_status();
+    }
+    let open: Vec<Status> = kids
+        .iter()
+        .filter(|k| !k.done)
+        .map(|k| k.own_status())
+        .collect();
+    let all = |f: &dyn Fn(Status) -> bool| open.iter().all(|s| f(*s));
+    let any = |s: Status| open.contains(&s);
+    if open.is_empty() {
+        Status::AllDone
+    } else if any(Status::Doing) {
+        Status::Doing
+    } else if all(&|s| s == Status::Blocked) {
+        Status::Blocked
+    } else if all(&|s| matches!(s, Status::Review | Status::Blocked)) {
+        Status::Review
+    } else if any(Status::Paused) {
+        Status::Paused
+    } else {
+        Status::Todo
+    }
+}
+
+/// Motivos de bloqueio a mostrar: o da tarefa e, numa mãe, o de cada filha aberta bloqueada
+/// (`título: motivo`).
+pub fn blocked_reasons(t: &Task, kids: &[&Task]) -> Vec<String> {
+    let mut out = Vec::new();
+    if t.blocked() && !t.reason.trim().is_empty() {
+        out.push(one_line(&t.reason));
+    }
+    for k in kids.iter().filter(|k| !k.done && k.blocked()) {
+        out.push(if k.reason.trim().is_empty() {
+            k.title.clone()
+        } else {
+            format!("{}: {}", k.title, one_line(&k.reason))
+        });
+    }
+    out
+}
+
+fn one_line(s: &str) -> String {
+    s.trim().replace('\n', " ")
+}
+
+/// Filhas de cada mãe, na ordem (rank, criação).
+pub fn children_map(tasks: &[Task]) -> HashMap<Id, Vec<&Task>> {
+    let mut m: HashMap<Id, Vec<&Task>> = HashMap::new();
+    for t in tasks {
+        if let Some(p) = t.parent {
+            m.entry(p).or_default().push(t);
+        }
+    }
+    for v in m.values_mut() {
+        v.sort_by(|a, b| {
+            (a.rank, a.created_at)
+                .partial_cmp(&(b.rank, b.created_at))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    m
+}
+
+/// (concluídas, total) das filhas: o "2/6" da linha da mãe.
+pub fn progress(kids: &[&Task]) -> (usize, usize) {
+    (kids.iter().filter(|k| k.done).count(), kids.len())
+}
+
+/// Resumo curto das filhas abertas: "1 fazendo · 3 bloqueadas · 2 não comecei".
+pub fn kids_summary(kids: &[&Task]) -> String {
+    let order = [
+        (Status::Doing, "fazendo", "fazendo"),
+        (Status::Blocked, "bloqueada", "bloqueadas"),
+        (Status::Review, "em review", "em review"),
+        (Status::Paused, "parada", "paradas"),
+        (Status::Todo, "não comecei", "não comecei"),
+    ];
+    let mut parts = Vec::new();
+    for (s, one, many) in order {
+        let n = kids
+            .iter()
+            .filter(|k| !k.done && k.own_status() == s)
+            .count();
+        if n > 0 {
+            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
+    }
+    parts.join(" · ")
 }
 
 /// `#Infra` → `infra`. Vazio quando não sobra nada.
@@ -425,4 +597,198 @@ pub fn parse_tags(s: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kid(p: &Task, title: &str, s: Status) -> Task {
+        let mut k = Task::child_of(p.id, title);
+        match s {
+            Status::Doing => {
+                k.toggle_doing();
+            }
+            Status::Paused => {
+                k.toggle_doing();
+                k.toggle_doing();
+            }
+            Status::Blocked => {
+                k.toggle_blocked();
+                k.reason = format!("motivo {title}");
+            }
+            Status::Review => {
+                k.toggle_tag(TAG_REVIEW);
+            }
+            Status::Done => {
+                k.done = true;
+                k.touch();
+            }
+            Status::Todo | Status::AllDone => {}
+        }
+        assert_eq!(k.own_status(), s, "montagem de {title}");
+        k
+    }
+
+    fn derive(p: &Task, kids: &[Task]) -> Status {
+        let refs: Vec<&Task> = kids.iter().collect();
+        derived_status(p, &refs)
+    }
+
+    use Status::*;
+
+    #[test]
+    fn sem_filhas_vale_o_status_dela() {
+        let mut t = Task::new("solta");
+        assert_eq!(derive(&t, &[]), Todo);
+        t.toggle_doing();
+        assert_eq!(derive(&t, &[]), Doing);
+        t.toggle_doing();
+        assert_eq!(derive(&t, &[]), Paused);
+        t.toggle_tag(TAG_REVIEW);
+        assert_eq!(derive(&t, &[]), Review);
+        t.toggle_blocked();
+        assert_eq!(derive(&t, &[]), Blocked);
+        t.done = true;
+        assert_eq!(derive(&t, &[]), Done);
+    }
+
+    #[test]
+    fn uma_filha_fazendo_puxa_a_mae_pra_fazendo() {
+        // "Seguro": tudo bloqueado, mas uma filha em andamento
+        let p = Task::new("Seguro");
+        let kids = [
+            kid(&p, "a", Blocked),
+            kid(&p, "b", Blocked),
+            kid(&p, "c", Doing),
+            kid(&p, "d", Review),
+            kid(&p, "e", Done),
+        ];
+        assert_eq!(derive(&p, &kids), Doing);
+    }
+
+    #[test]
+    fn todas_abertas_bloqueadas_bloqueiam_a_mae_com_os_motivos() {
+        let p = Task::new("Motor");
+        let kids = [
+            kid(&p, "a", Blocked),
+            kid(&p, "b", Blocked),
+            kid(&p, "c", Done),
+        ];
+        assert_eq!(derive(&p, &kids), Blocked);
+        let refs: Vec<&Task> = kids.iter().collect();
+        assert_eq!(blocked_reasons(&p, &refs), ["a: motivo a", "b: motivo b"]);
+    }
+
+    #[test]
+    fn review_com_bloqueadas_vira_code_review() {
+        let p = Task::new("p");
+        assert_eq!(
+            derive(&p, &[kid(&p, "a", Review), kid(&p, "b", Blocked)]),
+            Review
+        );
+        assert_eq!(derive(&p, &[kid(&p, "a", Review)]), Review);
+        // uma não comecei no meio: não está esperando ninguém
+        assert_eq!(
+            derive(&p, &[kid(&p, "a", Review), kid(&p, "b", Todo)]),
+            Todo
+        );
+    }
+
+    #[test]
+    fn parada_e_nao_comecei() {
+        let p = Task::new("p");
+        assert_eq!(
+            derive(
+                &p,
+                &[
+                    kid(&p, "a", Paused),
+                    kid(&p, "b", Todo),
+                    kid(&p, "c", Blocked)
+                ]
+            ),
+            Paused
+        );
+        assert_eq!(
+            derive(&p, &[kid(&p, "a", Todo), kid(&p, "b", Review)]),
+            Todo
+        );
+    }
+
+    #[test]
+    fn todas_concluidas_mostra_tudo_feito_sem_concluir_a_mae() {
+        let mut p = Task::new("p");
+        let kids = [kid(&p, "a", Done), kid(&p, "b", Done)];
+        assert_eq!(derive(&p, &kids), AllDone);
+        assert!(!p.done);
+        p.done = true;
+        assert_eq!(derive(&p, &kids), Done);
+    }
+
+    #[test]
+    fn mae_bloqueada_a_mao_prevalece() {
+        let mut p = Task::new("p");
+        p.toggle_blocked();
+        p.reason = "esperando o jurídico".into();
+        let kids = [kid(&p, "a", Doing), kid(&p, "b", Blocked)];
+        assert_eq!(derive(&p, &kids), Blocked);
+        let refs: Vec<&Task> = kids.iter().collect();
+        assert_eq!(
+            blocked_reasons(&p, &refs),
+            ["esperando o jurídico", "b: motivo b"]
+        );
+        // a própria fazendo/parada da mãe não conta quando ela tem filhas
+        let mut q = Task::new("q");
+        q.toggle_doing();
+        assert_eq!(derive(&q, &[kid(&q, "a", Todo)]), Todo);
+    }
+
+    #[test]
+    fn bloquear_para_e_comecar_desbloqueia() {
+        let mut t = Task::new("x");
+        t.toggle_doing();
+        assert!(t.toggle_blocked());
+        assert_eq!(t.own_status(), Blocked);
+        assert!(t.paused_at.is_some());
+        t.reason = "fica guardado".into();
+        assert!(t.toggle_doing());
+        assert!(!t.blocked());
+        assert_eq!(t.reason, "fica guardado");
+    }
+
+    #[test]
+    fn resumo_e_progresso_das_filhas() {
+        let p = Task::new("p");
+        let kids = [
+            kid(&p, "a", Doing),
+            kid(&p, "b", Blocked),
+            kid(&p, "c", Blocked),
+            kid(&p, "d", Todo),
+            kid(&p, "e", Done),
+        ];
+        let refs: Vec<&Task> = kids.iter().collect();
+        assert_eq!(progress(&refs), (1, 5));
+        assert_eq!(
+            kids_summary(&refs),
+            "1 fazendo · 2 bloqueadas · 1 não comecei"
+        );
+        let all = kids.to_vec();
+        let m = children_map(&all);
+        assert_eq!(m[&p.id].len(), 5);
+    }
+
+    #[test]
+    fn bloqueada_antiga_move_o_motivo_das_notas() {
+        let mut t = Task::new("x");
+        t.toggle_tag(TAG_BLOCKED);
+        t.notes = "Deploy APP".into();
+        t.migrate();
+        assert_eq!(t.reason, "Deploy APP");
+        assert!(t.notes.is_empty());
+        // não bloqueada: notes é descrição, fica
+        let mut u = Task::new("y");
+        u.notes = "Esperar Rafa".into();
+        u.migrate();
+        assert_eq!(u.notes, "Esperar Rafa");
+    }
 }

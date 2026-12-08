@@ -44,7 +44,56 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        let s = Self { conn };
+        s.migrate_subtasks()?;
+        Ok(s)
+    }
+
+    /// O checklist antigo (`subtasks` dentro do JSON da tarefa) vira tarefas filhas de verdade,
+    /// com `parent`. Cada item mantém título e se estava concluído, na mesma ordem (rank).
+    /// Roda ao abrir; o `BEGIN IMMEDIATE` + reler dentro da transação deixa dois processos
+    /// (app e CLI) abrirem ao mesmo tempo sem duplicar filhas.
+    fn migrate_subtasks(&self) -> Result<()> {
+        const PENDING: &str = r#"SELECT json FROM tasks WHERE json LIKE '%"subtasks":[{%'"#;
+        let any: bool = self
+            .conn
+            .query_row(&format!("SELECT EXISTS({PENDING})"), [], |r| r.get(0))?;
+        if !any {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| -> Result<()> {
+            let rows: Vec<String> = {
+                let mut stmt = self.conn.prepare(PENDING)?;
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for json in rows {
+                let Ok(mut parent) = serde_json::from_str::<Task>(&json) else {
+                    continue;
+                };
+                parent.migrate();
+                for (i, s) in std::mem::take(&mut parent.subtasks).into_iter().enumerate() {
+                    let mut k = Task::child_of(parent.id, s.title);
+                    k.done = s.done;
+                    k.done_at = s.done.then_some(parent.updated_at);
+                    k.rank = i as f64;
+                    // mesma ordem mesmo se o rank empatar
+                    k.created_at = parent.created_at + chrono::Duration::milliseconds(i as i64);
+                    self.save_task(&k)?;
+                }
+                self.save_task(&parent)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Muda quando OUTRA conexão escreve no banco.
@@ -100,7 +149,12 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+        Ok(json
+            .and_then(|j| serde_json::from_str::<Task>(&j).ok())
+            .map(|mut t| {
+                t.migrate();
+                t
+            }))
     }
 
     pub fn save_task(&self, t: &Task) -> Result<()> {
@@ -287,43 +341,70 @@ mod tests {
         assert_eq!(all[0].due, chrono::NaiveDate::from_ymd_opt(2026, 10, 14));
     }
 
+    /// Checklist antigo (v2 e `text` da v1) vira tarefas filhas, sem perder título, ordem
+    /// nem o concluído; a mãe fica sem o campo e reabrir não duplica.
     #[test]
-    fn subtarefas_salvam_e_antigas_continuam_abrindo() {
-        let s = Store::open_in_memory().unwrap();
-        let mut t = Task::new("deploy");
-        t.add_subtask("migração");
-        t.add_subtask("  ");
-        t.add_subtask("smoke test");
-        t.toggle_subtask(0);
-        s.save_task(&t).unwrap();
-        let back = s.task(t.id).unwrap().unwrap();
-        assert_eq!(back.subtask_progress(), (1, 2));
-        assert_eq!(back.subtasks[1].title, "smoke test");
-        // sem o campo (v2 antes das subtarefas) e no formato da v1 (`text`)
-        let (a, b) = (Id::new_v4(), Id::new_v4());
-        for (id, extra) in [
-            (a, String::new()),
-            (
-                b,
-                r#","subtasks":[{"text":"velha","done":true}]"#.to_string(),
-            ),
-        ] {
-            s.conn
-                .execute(
-                    "INSERT INTO tasks (id, json, updated_at) VALUES (?1, ?2, '')",
-                    params![
-                        id.to_string(),
-                        format!(
-                            r#"{{"id":"{id}","title":"x"{extra},"created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-01T00:00:00Z"}}"#
-                        )
-                    ],
+    fn subtarefas_antigas_viram_tarefas_filhas() {
+        let dir = std::env::temp_dir().join(format!("aic-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("t.db");
+        let (a, b, c) = (Id::new_v4(), Id::new_v4(), Id::new_v4());
+        {
+            let s = Store::open(&path).unwrap();
+            for (id, extra) in [
+                (
+                    a,
+                    r#","doing_since":"2026-12-08T16:33:21Z","subtasks":[{"title":"Subir Pr Wallet.","done":false},{"title":"Deploy Aegis","done":true},{"title":"Criar Dashs","done":false}]"#,
+                ),
+                (b, r#","subtasks":[{"text":"velha","done":true}]"#),
+                (c, r#","subtasks":[]"#),
+            ] {
+                s.conn
+                    .execute(
+                        "INSERT INTO tasks (id, json, updated_at) VALUES (?1, ?2, '')",
+                        params![
+                            id.to_string(),
+                            format!(
+                                r#"{{"id":"{id}","title":"t-{id}"{extra},"created_at":"2026-10-01T00:00:00Z","updated_at":"2026-10-02T00:00:00Z"}}"#
+                            )
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        for _ in 0..2 {
+            // abrir de novo não duplica
+            let s = Store::open(&path).unwrap();
+            let all = s.tasks().unwrap();
+            assert_eq!(all.len(), 3 + 4);
+            let m = crate::model::children_map(&all);
+            let kids: Vec<(&str, bool)> =
+                m[&a].iter().map(|k| (k.title.as_str(), k.done)).collect();
+            assert_eq!(
+                kids,
+                [
+                    ("Subir Pr Wallet.", false),
+                    ("Deploy Aegis", true),
+                    ("Criar Dashs", false)
+                ]
+            );
+            assert!(m[&a][1].done_at.is_some());
+            assert_eq!(m[&b][0].title, "velha");
+            assert!(m[&b][0].done);
+            assert!(!m.contains_key(&c));
+            let pa = s.task(a).unwrap().unwrap();
+            assert!(pa.subtasks.is_empty());
+            assert!(pa.doing_since.is_some(), "o resto da mãe fica igual");
+            let raw: String = s
+                .conn
+                .query_row(
+                    "SELECT json FROM tasks WHERE id = ?1",
+                    params![a.to_string()],
+                    |r| r.get(0),
                 )
                 .unwrap();
+            assert!(!raw.contains("subtasks"));
         }
-        assert!(s.task(a).unwrap().unwrap().subtasks.is_empty());
-        let old = s.task(b).unwrap().unwrap();
-        assert_eq!(old.subtasks[0].title, "velha");
-        assert!(old.subtasks[0].done);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

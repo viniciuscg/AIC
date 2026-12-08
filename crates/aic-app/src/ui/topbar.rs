@@ -274,19 +274,14 @@ fn sessions_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
 fn tasks_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
     use super::tasks::{Tab, set_tab};
     let today = chrono::Local::now().date_naive();
-    let open = app.tasks.iter().filter(|t| !t.done).count();
-    let blocked = app.tasks.iter().filter(|t| !t.done && t.blocked()).count();
-    let review = app
-        .tasks
-        .iter()
-        .filter(|t| !t.done && t.in_review())
-        .count();
+    // só as mães (e tarefas sem filhas), com o status vindo das filhas
+    let statuses = super::tasks::root_statuses(&app.tasks);
+    let count = |s: aic_core::Status| statuses.iter().filter(|(_, x)| *x == s).count();
+    let open = statuses.len();
+    let blocked = count(aic_core::Status::Blocked);
+    let review = count(aic_core::Status::Review);
     let done_today = super::tasks::done_since(&app.tasks, today);
-    let doing = app
-        .tasks
-        .iter()
-        .filter(|t| !t.done && t.doing_since.is_some())
-        .count();
+    let doing = count(aic_core::Status::Doing);
     let tabs = [Tab::Open, Tab::Backlog, Tab::Done];
     let items: Vec<Item> = tabs
         .iter()

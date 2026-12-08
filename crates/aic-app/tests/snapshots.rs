@@ -546,3 +546,83 @@ fn splash() {
     settle(&mut h, 300);
     shot(&mut h, "assistente");
 }
+
+/// Backlog com subtarefas: só as mães por status (derivado das filhas), uma aberta com as filhas.
+#[test]
+fn backlog_com_subtarefas() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _dir = sandbox("backlog-subtarefas");
+    let mut h = harness([1400.0, 860.0]);
+    settle(&mut h, 300);
+    let app = h.state_mut().as_mut().unwrap();
+    let today = chrono::Local::now().date_naive();
+    let seguro = Task::new("Seguro");
+    let seguro_id = seguro.id;
+    let mut kids = vec![];
+    for (i, (title, st, reason)) in [
+        ("Subir PR Wallet", "doing", ""),
+        (
+            "Pegar chaves de PROD da Icatu",
+            "blocked",
+            "Icatu não respondeu",
+        ),
+        ("Deploy Aegis", "review", ""),
+        (
+            "Aguardar resposta Icatu",
+            "blocked",
+            "fora do nosso controle",
+        ),
+        ("Criar dashs Aegis", "todo", ""),
+        ("Subir App", "done", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut k = Task::child_of(seguro.id, title);
+        k.rank = i as f64;
+        match st {
+            "doing" => {
+                k.toggle_doing();
+            }
+            "blocked" => {
+                k.toggle_blocked();
+                k.reason = reason.into();
+            }
+            "review" => {
+                k.toggle_tag(aic_core::TAG_REVIEW);
+            }
+            "done" => k.done = true,
+            _ => {}
+        }
+        kids.push(k);
+    }
+    let motor = Task::new("Motor");
+    for (i, (t, r)) in [
+        ("Estudar v2 do credit-engine", "esperando o Rafa"),
+        ("Levar rating pro motor", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut k = Task::child_of(motor.id, t);
+        k.rank = i as f64;
+        k.toggle_blocked();
+        k.reason = r.into();
+        kids.push(k);
+    }
+    let mut solta = Task::new("Revisar alertas do Grafana");
+    solta.due = Some(today);
+    let mut pr = Task::new("PR do notificador");
+    pr.toggle_tag(aic_core::TAG_REVIEW);
+    for t in [seguro, motor, solta, pr].into_iter().chain(kids) {
+        app.save_task(t);
+    }
+    aic_app::ui::tasks::open(app);
+    app.tasks_ui.focus_input = false;
+    app.tasks_ui.tab = aic_app::ui::tasks::Tab::Backlog;
+    app.tasks_ui.selected = Some(seguro_id);
+    settle(&mut h, 200);
+    h.key_press(egui::Key::S);
+    settle(&mut h, 300);
+    shot(&mut h, "tarefas-backlog");
+}
