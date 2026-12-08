@@ -112,7 +112,7 @@ const HELP: &str = "aic (Anakin) — central de vibecode pessoal
 
 Uso:
   aic [--fresh]                                          abre o app
-  aic add \"texto @amanhã\" [--pai <id>]                  cria tarefa (a data é opcional; --pai: subtarefa)
+  aic add \"texto @amanhã\" [--pai <id>]                  cria tarefa, já fazendo (a data é opcional; --pai: subtarefa)
   aic tasks [--all] [--json]                             lista tarefas em árvore, com o status
   aic done <id>                                          conclui tarefa (a mãe conclui as filhas abertas)
   aic sub <id>                                           lista as subtarefas (numeradas a partir de 1)
@@ -348,6 +348,8 @@ fn add(text: &str, parent: Option<&str>) -> Result<()> {
         task.parent = Some(p.id);
         task.rank = kids(&store, p.id)?.len() as f64;
     }
+    // nasce fazendo (menos subtarefa, #estudo, #bloqueado e #review)
+    task.start_if_new();
     store.save_task(&task)?;
     let short = &task.id.to_string()[..8];
     let what = match &parent {

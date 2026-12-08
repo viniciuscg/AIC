@@ -270,19 +270,28 @@ fn sessions_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
     focus_status(app, ui, row, end + 16.0, theme);
 }
 
-/// Na aba Tarefas: Em andamento · Concluídas, igual à linha das sessões.
+/// Na aba Tarefas: Farol · Estudo · Concluídas, igual à linha das sessões.
 fn tasks_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
-    use super::tasks::{Tab, set_tab};
+    use super::tasks::{Tab, board, set_tab};
+    use aic_core::Status;
     let today = chrono::Local::now().date_naive();
-    // só as mães (e tarefas sem filhas), com o status vindo das filhas
-    let statuses = super::tasks::root_statuses(&app.tasks);
-    let count = |s: aic_core::Status| statuses.iter().filter(|(_, x)| *x == s).count();
-    let open = statuses.len();
-    let blocked = count(aic_core::Status::Blocked);
-    let review = count(aic_core::Status::Review);
+    // contagem por coluna do quadro (só as mães, com o status vindo das filhas)
+    let count = |tab: Tab, s: Status| {
+        board(&app.tasks, tab)
+            .into_iter()
+            .find(|(c, _)| *c == s)
+            .map_or(0, |(_, v)| v.len())
+    };
+    let doing = count(Tab::Farol, Status::Doing);
+    let blocked = count(Tab::Farol, Status::Blocked);
+    let review = count(Tab::Farol, Status::Review);
+    let study: usize = board(&app.tasks, Tab::Study)
+        .iter()
+        .map(|(_, v)| v.len())
+        .sum();
+    let studying = count(Tab::Study, Status::Doing);
     let done_today = super::tasks::done_since(&app.tasks, today);
-    let doing = count(aic_core::Status::Doing);
-    let tabs = [Tab::Open, Tab::Backlog, Tab::Done];
+    let tabs = [Tab::Farol, Tab::Study, Tab::Done];
     let items: Vec<Item> = tabs
         .iter()
         .map(|tab| {
@@ -295,8 +304,13 @@ fn tasks_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
                 FONT,
             );
             match tab {
-                Tab::Open => {
-                    push(&mut job, &format!(" {open}"), theme.faint, FONT - 1.0);
+                Tab::Farol => {
+                    let (txt, color) = if doing > 0 {
+                        (format!(" {doing} fazendo"), theme.accent_hi)
+                    } else {
+                        (" nada em andamento".to_string(), theme.faint)
+                    };
+                    push(&mut job, &txt, color, FONT - 1.0);
                     if blocked > 0 {
                         push(
                             &mut job,
@@ -314,13 +328,16 @@ fn tasks_row(app: &mut App, ui: &mut Ui, row: Rect, theme: &Theme) {
                         );
                     }
                 }
-                Tab::Backlog => {
-                    let (txt, color) = if doing > 0 {
-                        (format!(" {doing} fazendo"), theme.accent_hi)
-                    } else {
-                        (" nada em andamento".to_string(), theme.faint)
-                    };
-                    push(&mut job, &txt, color, FONT - 1.0);
+                Tab::Study => {
+                    push(&mut job, &format!(" {study}"), theme.faint, FONT - 1.0);
+                    if studying > 0 {
+                        push(
+                            &mut job,
+                            &format!(" · {studying} estudando"),
+                            theme.accent_hi,
+                            FONT - 1.0,
+                        );
+                    }
                 }
                 Tab::Done if done_today > 0 => {
                     push(

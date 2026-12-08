@@ -84,40 +84,39 @@ focus_left = ["h", "←"]
 
 ## Tarefas
 
-Uma lista à parte, no jeito do "Próximos" do Todoist: **data e tarefa**, agrupadas por dia. Não tem ligação nenhuma com sessões ou terminais.
+Uma lista à parte, sem ligação nenhuma com sessões ou terminais. Na barra, embaixo das abas, tem **Farol · Estudo · Concluídas** (`c` passa de uma pra outra).
 
-**Ctrl+B t** abre com o cursor no campo. A régua do topo mostra duas semanas: clicar num dia escolhe a data. O campo da data entende `hoje`, `amanhã`, `sex`, `15/11`, `+3` (vazio = sem data), e `@sexta` no meio do texto também vale. **Enter** cria e continua no campo.
+**Ctrl+B t** abre com o cursor no campo. O campo da data entende `hoje`, `amanhã`, `sex`, `15/11`, `+3` (vazio = sem data), e `@sexta` no meio do texto também vale. **Enter** cria e continua no campo.
 
-A lista mostra as atrasadas (com um botão pra mandar tudo pra hoje), os próximos 7 dias, mais tarde e sem data.
+**Farol** é um quadro com as colunas lado a lado: **Fazendo | Bloqueadas | Code review | Paradas**, cada uma com contador. Mostra só as tarefas mães (e as tarefas sem subtarefas). **Tarefa nova nasce fazendo**; `f` para e ela vai pra Paradas; `f` de novo puxa de volta pra Fazendo. Não existe mais "não comecei": tarefa que nunca foi começada fica em Paradas. Começar uma tarefa bloqueada tira o bloqueio; bloquear uma que estava sendo feita para ela. Concluir tira do quadro. `h`/`l` pulam pra coluna do lado e `Shift+J`/`Shift+K` mudam a ordem dentro da coluna. A tarefa mostra o chip "▶ fazendo · 2 h" ou "⏸ parada há 3 d" e a data, se tiver.
 
-Na barra, embaixo das abas, tem **Em andamento · Backlog · Concluídas** (`c` passa de uma pra outra).
-
-**Backlog** é a visão do que atacar, sem olhar data. Mostra só as tarefas mães (e as tarefas sem subtarefas), em seções com contador: **Fazendo agora**, **Não comecei**, **Paradas** (começou e largou, com há quanto tempo), **Code review** e **Bloqueadas**. `f` numa tarefa começa a fazer; `f` de novo para, e ela vai pra Paradas. `Shift+F` devolve pra Não comecei. Começar uma tarefa bloqueada tira o bloqueio; bloquear uma que estava sendo feita para ela. Concluir tira do backlog. Na lista por data, a tarefa mostra o chip "▶ fazendo" ou "⏸ parada há 3 d".
+**Estudo** é o mesmo quadro, só com as tarefas `#estudo`. Elas **saem do Farol**, a menos que você puxe pra Fazendo (`f`): aí aparecem nos dois. Tarefa `#estudo` nasce parada, e a criada com a aba Estudo aberta já ganha a tag.
 
 Concluídas fica agrupada pelo dia em que você concluiu, com a hora, e em cima mostra quantas foram hoje, na semana, no mês e no total.
 
-**Tags**: `#infra` no texto da tarefa nova vira tag, ou `t` numa tarefa pra editar. A tag `#bloqueado` (ou a tecla `b`) deixa a tarefa vermelha e já abre o campo do **motivo** (`Shift+B` edita o motivo depois; desbloquear guarda o motivo pra próxima vez). A tag `#review` (ou a tecla `r`) marca a tarefa como **em code review**: ela ganha a faixa e o chip na cor de atenção, aparece na seção "Code review" do Backlog e na contagem da barra. `m` escreve uma descrição. Embaixo do título aparece o motivo (se bloqueada) ou a descrição.
+**Tags**: `#infra` no texto da tarefa nova vira tag, ou `t` numa tarefa pra editar. A tag `#bloqueado` (ou a tecla `b`) deixa a tarefa vermelha e já abre o campo do **motivo** (`Shift+B` edita o motivo depois; desbloquear guarda o motivo pra próxima vez). A tag `#review` (ou a tecla `r`) marca a tarefa como **em code review**: ela ganha a faixa e o chip na cor de atenção, aparece na coluna "Code review" e na contagem da barra. Tarefa que nasce com `#bloqueado` ou `#review` não nasce fazendo. `m` escreve uma descrição. Embaixo do título aparece o motivo (se bloqueada) ou a descrição.
 
-**Subtarefas** são tarefas de verdade, filhas de outra (um nível só): têm status, motivo, data, tags, descrição e code review, com os mesmos atalhos. As listas mostram só as mães; `s` (ou o chip `⏵ 2/6` da linha, ou o `+ sub` que aparece ao passar o mouse) abre as filhas logo abaixo, cada uma com o seu status e motivo, e o campo **+ subtarefa** (**Enter** cria e continua no campo, `@data` e `#tag` valem; `Shift+S` vai direto pra ele). Com a mãe aberta, `j`/`k` anda pelas filhas e todos os atalhos valem nelas. `s` ou `Shift+S` numa filha agem na mãe.
+**Subtarefas** são tarefas de verdade, filhas de outra (um nível só): têm status, motivo, data, tags, descrição e code review, com os mesmos atalhos. Subtarefa nova nasce parada. O quadro mostra só as mães; `s` (ou o chip `⏵ 2/6` da linha, ou o `+ sub` que aparece ao passar o mouse) abre as filhas logo abaixo, cada uma com o seu status e motivo, e o campo **+ subtarefa** (**Enter** cria e continua no campo, `@data` e `#tag` valem; `Shift+S` vai direto pra ele). Com a mãe aberta, `j`/`k` anda pelas filhas e todos os atalhos valem nelas. `s` ou `Shift+S` numa filha agem na mãe.
 
-Na linha da mãe: o contador (`2/6`, verde quando tudo foi feito) e um resumo curto das filhas ("1 fazendo · 2 bloqueadas · 1 não comecei"). O **status da mãe vem das filhas abertas**:
+Na linha da mãe: o contador (`2/6`, verde quando tudo foi feito) e um resumo curto das filhas ("1 fazendo · 2 bloqueadas · 1 parada"). O **status da mãe vem das filhas abertas**:
 
-1. alguma filha fazendo agora → a mãe está **fazendo agora** (mesmo com as outras bloqueadas);
+1. alguma filha fazendo → a mãe está **fazendo** (mesmo com as outras bloqueadas);
 2. senão, todas as abertas bloqueadas → **bloqueada**, e o motivo mostrado é a lista dos motivos das filhas (mais o da mãe, se tiver);
 3. senão, todas as abertas em code review ou bloqueadas (ao menos uma em review) → **code review**;
-4. senão, alguma parada → **parada**; senão → **não comecei**;
-5. todas concluídas → a mãe mostra **✓ tudo feito · x conclui** (fica em Fazendo agora); ela não se conclui sozinha.
+4. senão, alguma parada → **parada**;
+5. senão (nenhuma filha começou ainda) → vale o da própria mãe: como ela nasce fazendo, continua em Fazendo até uma filha começar ou parar; daí em diante quem manda são as filhas;
+6. todas concluídas → a mãe mostra **✓ tudo feito · x conclui** (fica em Fazendo); ela não se conclui sozinha.
 
-A mãe pode ser bloqueada à mão (`b`) com motivo próprio, e isso prevalece. Na mãe, `f` começa a primeira filha aberta que não está bloqueada nem em review (ou para as que estão sendo feitas); `r` e `Shift+F` valem só nas filhas. Concluir a mãe (`x`) conclui as filhas abertas junto; apagar (`d`) apaga as filhas junto (`u` traz tudo de volta). Em Concluídas, a filha aparece como "Mãe › filha".
+A mãe pode ser bloqueada à mão (`b`) com motivo próprio, e isso prevalece. Na mãe, `f` para o que está sendo feito (as filhas, ou a própria mãe se nenhuma começou) ou, se ela está parada, começa a primeira filha aberta que não está bloqueada nem em review; `r` vale só nas filhas. Concluir a mãe (`x`) conclui as filhas abertas junto; apagar (`d`) apaga as filhas junto (`u` traz tudo de volta). Em Concluídas, a filha aparece como "Mãe › filha".
 
 **Datas sem ano** (`15/11`, `@01/12`) ficam no ano corrente, mesmo que já tenham passado: a tarefa nasce atrasada. A única exceção é a virada de ano: uma data mais de seis meses pra trás (janeiro escrito em dezembro) vai pro ano que vem. Pra outro ano, escreva: `01/12/27`.
 
 | Tecla (fora do campo) | Ação |
 | --- | --- |
 | `n` | escrever uma nova |
-| `h` / `l` | dia anterior / seguinte da tarefa nova |
+| `h` / `l` | coluna da esquerda / direita (na mesma altura) |
 | `j` / `k` | andar na lista |
-| `Shift+K` / `Shift+J` | subir / descer a tarefa dentro do dia, ou a filha entre as irmãs (a ordem fica salva) |
+| `Shift+K` / `Shift+J` | subir / descer a tarefa dentro da coluna, ou a filha entre as irmãs (a ordem fica salva) |
 | `Home` / `End` | mandar a tarefa pro topo / fim do dia (também no menu do botão direito) |
 | `x` ou `Espaço` | concluir (em Concluídas, reabre) |
 | `e` ou `Enter` | editar o título |
@@ -126,9 +125,8 @@ A mãe pode ser bloqueada à mão (`b`) com motivo próprio, e isso prevalece. N
 | `H` | mandar as atrasadas pra hoje |
 | `d`, depois `u` | apagar, desfazer |
 | `o` | abrir o link que estiver no título |
-| `c` | alternar Em andamento / Backlog / Concluídas |
-| `f` | começar a fazer / parar |
-| `Shift+F` | voltar pra "não comecei" |
+| `c` | alternar Farol / Estudo / Concluídas |
+| `f` | começar a fazer / parar (vai pra Paradas) |
 | `t` | editar as tags (`#a #b`) |
 | `b` | bloquear (pede o motivo) / desbloquear |
 | `Shift+B` | editar o motivo do bloqueio |
@@ -137,9 +135,9 @@ A mãe pode ser bloqueada à mão (`b`) com motivo próprio, e isso prevalece. N
 | `s` / `Shift+S` | abrir/fechar as subtarefas / escrever uma nova |
 | `Esc` | voltar pros terminais |
 
-Pelo terminal: `aic add "pagar o boleto @sexta"` (`#review` e `#bloqueado` no texto também valem), `aic add "rodar a migração" --pai <id>` (subtarefa; `aic sub <id> "título"` faz o mesmo), `aic tasks` (em árvore, com o status de cada uma e o derivado da mãe), `aic tasks --json` (cada tarefa com `parent`, `status` — `todo`, `doing`, `paused`, `review`, `blocked`, `all_done`, `done` —, `subtasks` `[feitas, total]` na mãe e `blocked_reasons`), `aic done <id>` (serve pra filha; na mãe conclui as filhas abertas junto), `aic sub <id>` (lista as filhas), `aic sub done|undo|rm <id> <n>` (n começa em 1).
+Pelo terminal: `aic add "pagar o boleto @sexta"` (nasce fazendo; `#review`, `#bloqueado` e `#estudo` no texto também valem), `aic add "rodar a migração" --pai <id>` (subtarefa; `aic sub <id> "título"` faz o mesmo), `aic tasks` (em árvore, com o status de cada uma e o derivado da mãe), `aic tasks --json` (cada tarefa com `parent`, `status` — `todo` (nunca começada), `doing`, `paused`, `review`, `blocked`, `all_done`, `done` —, `subtasks` `[feitas, total]` na mãe e `blocked_reasons`), `aic done <id>` (serve pra filha; na mãe conclui as filhas abertas junto), `aic sub <id>` (lista as filhas), `aic sub done|undo|rm <id> <n>` (n começa em 1).
 
-As subtarefas do checklist antigo (dentro da tarefa) viram tarefas filhas sozinhas na primeira vez que o app ou a CLI abrem o banco, com o mesmo título, ordem e concluído. Elas nascem em "não comecei": se a mãe estava em andamento, aperte `f` na filha que você está fazendo.
+As subtarefas do checklist antigo (dentro da tarefa) viram tarefas filhas sozinhas na primeira vez que o app ou a CLI abrem o banco, com o mesmo título, ordem e concluído. Elas nascem paradas; enquanto nenhuma começa, a mãe fica com o fazendo/parada que ela já tinha.
 
 ## Notas
 

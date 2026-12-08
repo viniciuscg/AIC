@@ -228,6 +228,8 @@ fn is_zero(n: &f64) -> bool {
 pub const TAG_BLOCKED: &str = "bloqueado";
 /// Tag especial: a tarefa está em code review (esperando alguém revisar).
 pub const TAG_REVIEW: &str = "review";
+/// Tag especial: assunto de estudo. Fica na aba Estudo e só aparece no Farol enquanto está sendo feita.
+pub const TAG_STUDY: &str = "estudo";
 
 /// Situação no backlog: fazendo agora, parada (comecei e larguei) ou não comecei.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,7 +373,26 @@ impl Task {
         }
     }
 
-    /// Volta pra "não comecei".
+    /// Tarefa nova (de primeiro nível) já nasce fazendo, menos as que nascem bloqueadas,
+    /// em code review ou de estudo (essas ficam paradas até o `f`).
+    pub fn start_if_new(&mut self) {
+        if self.parent.is_none()
+            && self.doing_since.is_none()
+            && !self.blocked()
+            && !self.in_review()
+            && !self.is_study()
+        {
+            self.doing_since = Some(Utc::now());
+            self.paused_at = None;
+        }
+    }
+
+    /// De estudo (`#estudo`).
+    pub fn is_study(&self) -> bool {
+        self.tags.iter().any(|t| t == TAG_STUDY)
+    }
+
+    /// Esquece o fazendo/parada (a mãe, quando as filhas passam a mandar no status).
     pub fn reset_stage(&mut self) {
         self.doing_since = None;
         self.paused_at = None;
@@ -447,7 +468,7 @@ impl Task {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Não comecei.
+    /// Nunca começada. Na tela entra junto com as paradas.
     Todo,
     /// Fazendo agora.
     Doing,
@@ -465,7 +486,7 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
-            Status::Todo => "não comecei",
+            Status::Todo => "parada",
             Status::Doing => "fazendo agora",
             Status::Paused => "parada",
             Status::Review => "code review",
@@ -483,7 +504,10 @@ impl Status {
 /// 3. alguma filha aberta fazendo → fazendo;
 /// 4. todas as abertas bloqueadas → bloqueada;
 /// 5. todas as abertas em review ou bloqueadas (ao menos uma em review) → code review;
-/// 6. alguma parada → parada; senão não comecei.
+/// 6. alguma parada → parada;
+/// 7. senão (as abertas nunca começadas, ou review misturado com nunca começadas) vale o
+///    fazendo/parada da própria mãe: a tarefa nasce fazendo e continua assim até uma filha
+///    começar ou parar (aí a mãe esquece o dela, ver `reset_stage`).
 pub fn derived_status(parent: &Task, kids: &[&Task]) -> Status {
     if parent.done {
         return Status::Done;
@@ -512,7 +536,11 @@ pub fn derived_status(parent: &Task, kids: &[&Task]) -> Status {
     } else if any(Status::Paused) {
         Status::Paused
     } else {
-        Status::Todo
+        match parent.stage() {
+            Stage::Doing => Status::Doing,
+            Stage::Paused => Status::Paused,
+            Stage::Todo => Status::Todo,
+        }
     }
 }
 
@@ -560,20 +588,25 @@ pub fn progress(kids: &[&Task]) -> (usize, usize) {
     (kids.iter().filter(|k| k.done).count(), kids.len())
 }
 
-/// Resumo curto das filhas abertas: "1 fazendo · 3 bloqueadas · 2 não comecei".
+/// Resumo curto das filhas abertas: "1 fazendo · 3 bloqueadas · 2 paradas".
+/// Nunca começada conta como parada.
 pub fn kids_summary(kids: &[&Task]) -> String {
     let order = [
         (Status::Doing, "fazendo", "fazendo"),
         (Status::Blocked, "bloqueada", "bloqueadas"),
         (Status::Review, "em review", "em review"),
         (Status::Paused, "parada", "paradas"),
-        (Status::Todo, "não comecei", "não comecei"),
     ];
     let mut parts = Vec::new();
     for (s, one, many) in order {
         let n = kids
             .iter()
-            .filter(|k| !k.done && k.own_status() == s)
+            .filter(|k| !k.done)
+            .map(|k| match k.own_status() {
+                Status::Todo => Status::Paused,
+                x => x,
+            })
+            .filter(|x| *x == s)
             .count();
         if n > 0 {
             parts.push(format!("{n} {}", if n == 1 { one } else { many }));
@@ -737,10 +770,11 @@ mod tests {
             blocked_reasons(&p, &refs),
             ["esperando o jurídico", "b: motivo b"]
         );
-        // a própria fazendo/parada da mãe não conta quando ela tem filhas
+        // filha começada manda mais que o fazendo da própria mãe
         let mut q = Task::new("q");
         q.toggle_doing();
-        assert_eq!(derive(&q, &[kid(&q, "a", Todo)]), Todo);
+        assert_eq!(derive(&q, &[kid(&q, "a", Paused)]), Paused);
+        assert_eq!(derive(&q, &[kid(&q, "a", Blocked)]), Blocked);
     }
 
     #[test]
@@ -768,10 +802,7 @@ mod tests {
         ];
         let refs: Vec<&Task> = kids.iter().collect();
         assert_eq!(progress(&refs), (1, 5));
-        assert_eq!(
-            kids_summary(&refs),
-            "1 fazendo · 2 bloqueadas · 1 não comecei"
-        );
+        assert_eq!(kids_summary(&refs), "1 fazendo · 2 bloqueadas · 1 parada");
         let all = kids.to_vec();
         let m = children_map(&all);
         assert_eq!(m[&p.id].len(), 5);
@@ -790,5 +821,33 @@ mod tests {
         u.notes = "Esperar Rafa".into();
         u.migrate();
         assert_eq!(u.notes, "Esperar Rafa");
+    }
+
+    #[test]
+    fn filhas_nunca_comecadas_seguem_a_mae() {
+        // mãe nasce fazendo; com filhas ainda não começadas continua fazendo
+        let mut p = Task::new("Seguro");
+        p.start_if_new();
+        assert_eq!(derive(&p, &[kid(&p, "a", Todo), kid(&p, "b", Todo)]), Doing);
+        p.toggle_doing();
+        assert_eq!(derive(&p, &[kid(&p, "a", Todo)]), Paused);
+        p.reset_stage();
+        assert_eq!(derive(&p, &[kid(&p, "a", Todo)]), Todo);
+    }
+
+    #[test]
+    fn tarefa_nova_nasce_fazendo_menos_estudo_bloqueada_e_review() {
+        let mut t = Task::new("x");
+        t.start_if_new();
+        assert_eq!(t.own_status(), Doing);
+        for tag in [TAG_STUDY, TAG_BLOCKED, TAG_REVIEW] {
+            let mut u = Task::new("y");
+            u.toggle_tag(tag);
+            u.start_if_new();
+            assert!(u.doing_since.is_none(), "{tag}");
+        }
+        let mut k = Task::child_of(t.id, "filha");
+        k.start_if_new();
+        assert_eq!(k.own_status(), Todo, "subtarefa nasce parada");
     }
 }

@@ -1,18 +1,23 @@
-//! Aba Tarefas, no jeito do "Próximos" do Todoist: data + tarefa, agrupadas por dia. Não tem
-//! ligação nenhuma com sessões ou terminais.
+//! Aba Tarefas. Três subabas (`c` alterna): **Farol**, um quadro lado a lado com Fazendo |
+//! Bloqueadas | Code review | Paradas; **Estudo**, o mesmo quadro só com as `#estudo`; e
+//! **Concluídas**. Não tem ligação nenhuma com sessões ou terminais.
 //!
-//! Tudo tem tecla (fora dos campos): `n` escreve, `h/l` escolhe o dia da nova, `j/k` anda, `J/K` sobe/desce
-//! no dia, `x` conclui, `e` edita, `< >` muda o dia, `1 2 3 0` hoje/amanhã/semana/sem data, `H` atrasadas pra
-//! hoje, `d` apaga, `u` desfaz, `o` abre o link, `c` alterna Em andamento / Backlog / Concluídas, `f` fazendo/parada, `F` volta pra não comecei, `t` tags, `b` bloqueia (pede o motivo), `B` edita o motivo,
-//! `r` code review, `m` descrição, `s` abre/fecha as subtarefas (`S` escreve uma nova), `Esc` volta pros terminais. `#tag` no texto da tarefa nova também vira tag.
+//! Tarefa nova nasce fazendo (as `#estudo`, `#bloqueado` e `#review` não); `f` para e ela vai pra
+//! Paradas. As `#estudo` saem do Farol, a menos que estejam sendo feitas.
 //!
-//! Subtarefa é tarefa de verdade (`Task::parent`), com os mesmos atalhos. As listas mostram só as
+//! Tudo tem tecla (fora dos campos): `n` escreve, `j/k` anda, `h/l` troca de coluna, `J/K` sobe/desce
+//! na coluna, `x` conclui, `e` edita, `< >` muda o dia, `1 2 3 0` hoje/amanhã/semana/sem data, `H`
+//! atrasadas pra hoje, `d` apaga, `u` desfaz, `o` abre o link, `f` fazendo/parada, `t` tags, `b`
+//! bloqueia (pede o motivo), `B` edita o motivo, `r` code review, `m` descrição, `s` abre/fecha as
+//! subtarefas (`S` escreve uma nova), `Esc` volta pros terminais. `#tag` no texto também vira tag.
+//!
+//! Subtarefa é tarefa de verdade (`Task::parent`), com os mesmos atalhos. O quadro mostra só as
 //! tarefas mães; as filhas aparecem embaixo quando a mãe está aberta. O status da mãe com filhas
 //! vem delas (`aic_core::derived_status`).
 
 use aic_core::quickadd::{self, due_label, parse_date};
 use aic_core::{
-    Id, Stage, Status, TAG_BLOCKED, TAG_REVIEW, Task, blocked_reasons, children_map,
+    Id, Status, TAG_BLOCKED, TAG_REVIEW, TAG_STUDY, Task, blocked_reasons, children_map,
     derived_status, kids_summary, parse_tags, progress,
 };
 use std::collections::{HashMap, HashSet};
@@ -23,11 +28,17 @@ use egui::{Align, Color32, FontId, Key, Layout, Modifiers, RichText, Sense, Stro
 use crate::app::{App, ToastKind, View};
 use crate::theme::Theme;
 
-/// Dias sempre mostrados (hoje + 6), mesmo vazios, como o Todoist.
-const DAYS_SHOWN: i64 = 7;
-/// Dias na régua do topo.
-const STRIP_DAYS: i64 = 14;
+/// Largura da coluna da subaba Concluídas.
 const MAX_WIDTH: f32 = 900.0;
+/// Largura máxima do quadro (Farol/Estudo).
+const BOARD_MAX_WIDTH: f32 = 1700.0;
+/// As colunas do quadro, nessa ordem. Fazendo inclui as mães com tudo feito; Paradas, as nunca começadas.
+pub const COLUMNS: [Status; 4] = [
+    Status::Doing,
+    Status::Blocked,
+    Status::Review,
+    Status::Paused,
+];
 
 pub struct TasksState {
     pub input: String,
@@ -47,9 +58,8 @@ pub struct TasksState {
     focus_sub: Option<Id>,
     /// Mãe da tarefa selecionada (quando é uma filha), atualizada a cada frame.
     selected_parent: Option<Id>,
-    /// Em andamento ou Concluídas (a segunda linha da barra).
+    /// Farol, Estudo ou Concluídas (a segunda linha da barra).
     pub tab: Tab,
-    scroll_to: Option<NaiveDate>,
     /// O que o último `d` apagou (a tarefa e as filhas), pro `u`.
     undo: Vec<Task>,
 }
@@ -67,8 +77,7 @@ impl Default for TasksState {
             sub_input: HashMap::new(),
             focus_sub: None,
             selected_parent: None,
-            tab: Tab::Open,
-            scroll_to: None,
+            tab: Tab::Farol,
             undo: Vec::new(),
         }
     }
@@ -76,19 +85,28 @@ impl Default for TasksState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
+    /// Quadro: Fazendo | Bloqueadas | Code review | Paradas (só as mães, sem as de estudo paradas).
     #[default]
-    Open,
-    /// Fazendo agora · Não comecei · Paradas · Code review · Bloqueadas (só as mães).
-    Backlog,
+    Farol,
+    /// O mesmo quadro, só com as `#estudo`.
+    Study,
     Done,
 }
 
 impl Tab {
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Open => "Em andamento",
-            Tab::Backlog => "Backlog",
+            Tab::Farol => "Farol",
+            Tab::Study => "Estudo",
             Tab::Done => "Concluídas",
+        }
+    }
+
+    pub fn next(self) -> Tab {
+        match self {
+            Tab::Farol => Tab::Study,
+            Tab::Study => Tab::Done,
+            Tab::Done => Tab::Farol,
         }
     }
 }
@@ -237,72 +255,75 @@ fn toggle_expanded(st: &mut TasksState, t: &Task, has_kids: bool) {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Group {
-    Overdue,
-    Day(NaiveDate),
-    Later,
-    NoDate,
+    /// Uma coluna do quadro.
+    Column(Status),
     /// Na subaba Concluídas: mostra a hora em que concluiu.
     Finished,
     /// Filha, embaixo da mãe aberta.
     Child,
-    /// Na subaba Backlog: uma seção por status (fazendo agora inclui as mães com tudo feito).
-    Status(Status),
 }
 
-/// Backlog: só as mães (e tarefas sem filhas), por status derivado, na ordem
-/// Fazendo agora · Não comecei · Paradas · Code review · Bloqueadas.
-/// Seções vazias não aparecem, menos o "Fazendo agora".
-pub fn backlog_groups(tasks: &[Task]) -> Vec<(Group, Vec<&Task>)> {
+/// A coluna do quadro de uma mãe (ou tarefa sem filhas), pelo status derivado.
+fn column_of(s: Status) -> Status {
+    match s {
+        Status::AllDone => Status::Doing,
+        Status::Todo => Status::Paused,
+        x => x,
+    }
+}
+
+/// O quadro de uma subaba: as 4 colunas (`COLUMNS`) com as mães abertas.
+/// Farol: tudo menos as `#estudo` que não estão sendo feitas. Estudo: só as `#estudo`.
+/// Dentro da coluna vale o `rank` (`J`/`K`), depois: fazendo, as com tudo feito e quem começou
+/// antes; paradas, a que parou por último; bloqueadas e review, a mexida por último.
+pub fn board(tasks: &[Task], tab: Tab) -> Vec<(Status, Vec<&Task>)> {
     let kids = children_map(tasks);
     let none: Vec<&Task> = Vec::new();
-    let open = root_statuses(tasks);
-    let pick = |f: &dyn Fn(Status) -> bool| -> Vec<&Task> {
-        open.iter()
-            .filter(|(_, s)| f(*s))
-            .map(|(t, _)| *t)
-            .collect()
-    };
     let k = |t: &Task| kids.get(&t.id).unwrap_or(&none);
-    // fazendo: as com tudo feito primeiro (só falta concluir), depois quem começou antes
-    let mut doing = pick(&|s| matches!(s, Status::Doing | Status::AllDone));
-    doing.sort_by_key(|t| {
-        let since = std::iter::once(*t)
+    let open: Vec<(&Task, Status)> = root_statuses(tasks)
+        .into_iter()
+        .filter(|(t, s)| match tab {
+            Tab::Study => t.is_study(),
+            _ => !t.is_study() || column_of(*s) == Status::Doing,
+        })
+        .collect();
+    let since = |t: &Task| {
+        std::iter::once(t)
             .chain(k(t).iter().copied().filter(|c| !c.done))
             .filter_map(|c| c.doing_since)
-            .min();
-        (since.is_some(), since)
-    });
-    let mut todo = pick(&|s| s == Status::Todo);
-    todo.sort_by(|a, b| {
-        // com data primeiro, depois sem data
-        (a.due.is_none(), a.due, a.rank, a.created_at)
-            .partial_cmp(&(b.due.is_none(), b.due, b.rank, b.created_at))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+            .min()
+    };
     let last_pause = |t: &Task| {
         std::iter::once(t)
             .chain(k(t).iter().copied())
             .filter_map(|c| c.paused_at)
             .max()
     };
-    let mut paused = pick(&|s| s == Status::Paused);
-    paused.sort_by_key(|t| std::cmp::Reverse(last_pause(t)));
-    let mut review = pick(&|s| s == Status::Review);
-    review.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    let mut blocked = pick(&|s| s == Status::Blocked);
-    blocked.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    let mut out = vec![(Group::Status(Status::Doing), doing)];
-    for (s, v) in [
-        (Status::Todo, todo),
-        (Status::Paused, paused),
-        (Status::Review, review),
-        (Status::Blocked, blocked),
-    ] {
-        if !v.is_empty() {
-            out.push((Group::Status(s), v));
-        }
-    }
-    out
+    COLUMNS
+        .iter()
+        .map(|col| {
+            let mut v: Vec<(&Task, Status)> = open
+                .iter()
+                .copied()
+                .filter(|(_, s)| column_of(*s) == *col)
+                .collect();
+            v.sort_by(|(a, sa), (b, sb)| {
+                let by_rank = a
+                    .rank
+                    .partial_cmp(&b.rank)
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                let rest = match col {
+                    Status::Doing => {
+                        (*sa != Status::AllDone, since(a)).cmp(&(*sb != Status::AllDone, since(b)))
+                    }
+                    Status::Paused => last_pause(b).cmp(&last_pause(a)),
+                    _ => b.updated_at.cmp(&a.updated_at),
+                };
+                by_rank.then(rest).then(a.created_at.cmp(&b.created_at))
+            });
+            (*col, v.into_iter().map(|(t, _)| t).collect())
+        })
+        .collect()
 }
 
 /// "agora", "5 min", "3 h", "2 d".
@@ -314,50 +335,6 @@ fn ago(at: DateTime<Utc>) -> String {
         60..=1439 => format!("{} h", m / 60),
         _ => format!("{} d", m / 1440),
     }
-}
-
-/// Grupos e suas tarefas abertas, na ordem da tela.
-/// Só as mães (e tarefas sem filhas); as filhas aparecem embaixo da mãe aberta.
-pub fn groups(tasks: &[Task], today: NaiveDate) -> Vec<(Group, Vec<&Task>)> {
-    let mut open: Vec<&Task> = roots(tasks).into_iter().filter(|t| !t.done).collect();
-    open.sort_by(|a, b| {
-        (a.due, a.rank, a.created_at)
-            .partial_cmp(&(b.due, b.rank, b.created_at))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut out: Vec<(Group, Vec<&Task>)> = Vec::with_capacity(DAYS_SHOWN as usize + 3);
-    let overdue: Vec<&Task> = open
-        .iter()
-        .copied()
-        .filter(|t| t.due.is_some_and(|d| d < today))
-        .collect();
-    if !overdue.is_empty() {
-        out.push((Group::Overdue, overdue));
-    }
-    for i in 0..DAYS_SHOWN {
-        let day = today + Duration::days(i);
-        out.push((
-            Group::Day(day),
-            open.iter()
-                .copied()
-                .filter(|t| t.due == Some(day))
-                .collect(),
-        ));
-    }
-    let horizon = today + Duration::days(DAYS_SHOWN);
-    let later: Vec<&Task> = open
-        .iter()
-        .copied()
-        .filter(|t| t.due.is_some_and(|d| d >= horizon))
-        .collect();
-    if !later.is_empty() {
-        out.push((Group::Later, later));
-    }
-    let nodate: Vec<&Task> = open.iter().copied().filter(|t| t.due.is_none()).collect();
-    if !nodate.is_empty() {
-        out.push((Group::NoDate, nodate));
-    }
-    out
 }
 
 /// Quantas abertas pra hoje ou atrasadas (o número na barra).
@@ -403,72 +380,130 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let today = Local::now().date_naive();
     let mut st = std::mem::take(&mut app.tasks_ui);
 
-    // Lista achatada, pra andar no teclado.
-    let ids: Vec<Id> = match st.tab {
-        Tab::Open => groups(&app.tasks, today)
+    // Colunas achatadas (cada mãe e, se aberta, as filhas), pra andar no teclado.
+    let cols: Vec<Vec<Id>> = match st.tab {
+        Tab::Done => {
+            // Concluídas é uma lista corrida (mães e filhas), sem abrir
+            let ids = done_groups(&app.tasks)
+                .iter()
+                .flat_map(|(_, v)| v.iter().map(|t| t.id))
+                .collect::<Vec<_>>();
+            vec![cursors(ids.into_iter(), &app.tasks, &HashSet::new())]
+        }
+        tab => board(&app.tasks, tab)
             .iter()
-            .flat_map(|(_, v)| v.iter().map(|t| t.id))
-            .collect(),
-        Tab::Backlog => backlog_groups(&app.tasks)
-            .iter()
-            .flat_map(|(_, v)| v.iter().map(|t| t.id))
-            .collect(),
-        Tab::Done => done_groups(&app.tasks)
-            .iter()
-            .flat_map(|(_, v)| v.iter().map(|t| t.id))
+            .map(|(_, v)| cursors(v.iter().map(|t| t.id), &app.tasks, &st.expanded))
             .collect(),
     };
-    // Concluídas é uma lista corrida (mães e filhas), sem abrir
-    let none = HashSet::new();
-    let expanded = if st.tab == Tab::Done {
-        &none
-    } else {
-        &st.expanded
-    };
-    let order = cursors(ids.into_iter(), &app.tasks, expanded);
     st.selected_parent = st
         .selected
         .and_then(|s| app.tasks.iter().find(|t| t.id == s))
         .and_then(|t| t.parent);
     if app.modal.is_none() && !ui.ctx().egui_wants_keyboard_input() && st.editing.is_none() {
-        keys(app, ui, &mut st, &order, today);
+        keys(app, ui, &mut st, &cols, today);
     }
 
-    // coluna centralizada, ocupando a altura toda
     let area = ui.available_rect_before_wrap();
-    let width = MAX_WIDTH.min(area.width());
+    let max = if st.tab == Tab::Done {
+        MAX_WIDTH
+    } else {
+        BOARD_MAX_WIDTH
+    };
+    let width = max.min(area.width() - 24.0).max(200.0);
     let column = egui::Rect::from_center_size(area.center(), egui::vec2(width, area.height()));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(column));
     match st.tab {
-        Tab::Open => {
-            strip(app, &mut c, &mut st, today, &theme);
-            c.add_space(8.0);
-            composer(app, &mut c, &mut st, today, &theme);
-            c.add_space(10.0);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(&mut c, |ui| list(app, ui, &mut st, today, &theme));
-        }
-        Tab::Backlog => {
-            c.label(RichText::new(BACKLOG_KEYS).small().color(theme.faint));
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(&mut c, |ui| backlog_list(app, ui, &mut st, today, &theme));
-        }
         Tab::Done => {
             done_summary(app, &mut c, today, &theme);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(&mut c, |ui| done_list(app, ui, &mut st, today, &theme));
         }
+        tab => {
+            c.add_space(6.0);
+            composer(app, &mut c, &mut st, today, &theme);
+            c.label(RichText::new(BOARD_KEYS).small().color(theme.faint));
+            c.add_space(6.0);
+            board_view(app, &mut c, &mut st, tab, today, &theme);
+        }
     }
     ui.allocate_rect(area, Sense::hover());
     app.tasks_ui = st;
 }
 
-const BACKLOG_KEYS: &str = "só as mães · s abre as subtarefas · S nova subtarefa · f começa / para · F não comecei · b bloqueia · B motivo · r code review · m descrição · x conclui · c troca a subaba";
+const BOARD_KEYS: &str = "j k anda · h l troca de coluna · f começa / para · b bloqueia · B motivo · r code review · m descrição · s subtarefas · S nova subtarefa · x conclui · c troca a subaba";
 
-fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveDate) {
+/// As 4 colunas lado a lado, cada uma rolando sozinha.
+fn board_view(
+    app: &mut App,
+    ui: &mut Ui,
+    st: &mut TasksState,
+    tab: Tab,
+    today: NaiveDate,
+    theme: &Theme,
+) {
+    let owned: Vec<(Status, Vec<Task>)> = board(&app.tasks, tab)
+        .into_iter()
+        .map(|(s, v)| (s, v.into_iter().cloned().collect()))
+        .collect();
+    let gap = 12.0;
+    let n = owned.len() as f32;
+    let area = ui.available_rect_before_wrap();
+    let col_w = ((area.width() - gap * (n - 1.0)) / n).max(120.0);
+    for (i, (status, tasks)) in owned.into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(
+            area.min + egui::vec2(i as f32 * (col_w + gap), 0.0),
+            egui::vec2(col_w, area.height()),
+        );
+        let mut c = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(r)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let (title, color) = match status {
+            Status::Doing => ("Fazendo", theme.accent_hi),
+            Status::Blocked => ("Bloqueadas", theme.err),
+            Status::Review => ("Code review", theme.attention),
+            _ => ("Paradas", theme.warn),
+        };
+        let header = c.label(
+            RichText::new(format!("{title} · {}", tasks.len()))
+                .strong()
+                .color(color),
+        );
+        c.painter().hline(
+            r.left()..=r.right(),
+            header.rect.bottom() + 2.0,
+            Stroke::new(2.0, color.gamma_multiply(0.6)),
+        );
+        c.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("quadro", tab.label(), i))
+            .auto_shrink([false, false])
+            .show(&mut c, |ui| {
+                if tasks.is_empty() {
+                    let hint = match (status, tab) {
+                        (Status::Doing, Tab::Study) => {
+                            "Nada sendo estudado. f numa parada puxa pra cá (e pro Farol)."
+                        }
+                        (Status::Doing, _) => {
+                            "Nada agora. Tarefa nova nasce aqui; f numa parada puxa de volta."
+                        }
+                        _ => "Nada.",
+                    };
+                    ui.label(RichText::new(hint).small().color(theme.faint));
+                }
+                for t in &tasks {
+                    row(app, ui, st, t, &Group::Column(status), today, theme);
+                }
+                ui.add_space(24.0);
+            });
+    }
+}
+
+fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, cols: &[Vec<Id>], today: NaiveDate) {
+    let order: Vec<Id> = cols.concat();
+    let order = order.as_slice();
     let press = |k: Key| ui.input_mut(|i| crate::actions::consume_exact(i, Modifiers::NONE, k));
     let text = |c: &str| {
         ui.input_mut(|i| {
@@ -497,31 +532,27 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
         }
     }
     if press(Key::N) || press(Key::A) {
-        set_tab(st, Tab::Open);
+        if st.tab == Tab::Done {
+            set_tab(st, Tab::Farol);
+        }
         st.focus_input = true;
     }
     if press(Key::C) {
-        let next = match st.tab {
-            Tab::Open => Tab::Backlog,
-            Tab::Backlog => Tab::Done,
-            Tab::Done => Tab::Open,
-        };
-        set_tab(st, next);
+        set_tab(st, st.tab.next());
         return;
     }
-    // h/l: o dia da tarefa nova, na régua
-    let day_step = if press(Key::H) {
+    // h/l: coluna da esquerda/direita, na mesma altura (pula as vazias)
+    let col_step = if press(Key::H) {
         -1
     } else if press(Key::L) {
         1
     } else {
         0
     };
-    if day_step != 0 {
-        let base = parse_date(st.date.trim(), today).unwrap_or(today);
-        let d = (base + Duration::days(day_step)).max(today);
-        st.date = d.format("%d/%m/%Y").to_string();
-        st.scroll_to = Some(d);
+    if col_step != 0
+        && let Some(id) = column_jump(cols, st.selected, col_step)
+    {
+        st.selected = Some(id);
     }
     if text("H") {
         send_overdue_to_today(app, today);
@@ -543,7 +574,6 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
     let Some(t) = app.tasks.iter().find(|t| t.id == id).cloned() else {
         return;
     };
-    let has_kids = app.tasks.iter().any(|k| k.parent == Some(id));
     // pra onde o cursor vai quando a tarefa sai da lista: a próxima que não é filha dela
     let next_after = pos
         .and_then(|p| {
@@ -597,16 +627,6 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
     if press(Key::R) {
         toggle_review(app, id);
     }
-    if !t.done && text("F") {
-        if has_kids {
-            app.toast(
-                "A mãe segue as subtarefas: F numa subtarefa",
-                ToastKind::Info,
-            );
-        } else {
-            app.update_task(id, |x| x.reset_stage());
-        }
-    }
     if !t.done && press(Key::F) {
         toggle_doing(app, st, id);
     }
@@ -631,17 +651,28 @@ fn keys(app: &mut App, ui: &Ui, st: &mut TasksState, order: &[Id], today: NaiveD
     if text("<") {
         shift(app, id, -1, today);
     }
+    // vizinhas pro J/K: as mães da mesma coluna (filhas andam entre as irmãs)
+    let col_roots: Vec<Id> = cols
+        .iter()
+        .find(|c| c.contains(&id))
+        .map(|c| {
+            c.iter()
+                .copied()
+                .filter(|x| app.tasks.iter().any(|t| t.id == *x && t.parent.is_none()))
+                .collect()
+        })
+        .unwrap_or_default();
     if text("K") {
-        reorder(app, id, Move::Up);
+        reorder(app, id, Move::Up, &col_roots);
     }
     if text("J") {
-        reorder(app, id, Move::Down);
+        reorder(app, id, Move::Down, &col_roots);
     }
     if press(Key::Home) {
-        reorder(app, id, Move::Top);
+        reorder(app, id, Move::Top, &col_roots);
     }
     if press(Key::End) {
-        reorder(app, id, Move::Bottom);
+        reorder(app, id, Move::Bottom, &col_roots);
     }
 }
 
@@ -654,26 +685,26 @@ enum Move {
     Bottom,
 }
 
-/// Nova ordem com `id` movida: entre as irmãs (filha) ou entre as mães abertas do mesmo dia.
-/// Devolve (id, rank) de todas da vizinhança, ou nada se já está no lugar.
-fn reordered(tasks: &[Task], id: Id, mv: Move) -> Vec<(Id, f64)> {
+/// Nova ordem com `id` movida: entre as irmãs (filha) ou entre as mães da mesma coluna
+/// (`col`, na ordem da tela). Devolve (id, rank) de todas da vizinhança, ou nada se já está no lugar.
+fn reordered(tasks: &[Task], id: Id, mv: Move, col: &[Id]) -> Vec<(Id, f64)> {
     let Some(me) = tasks.iter().find(|t| t.id == id) else {
         return vec![];
     };
     let ids: HashSet<Id> = tasks.iter().map(|t| t.id).collect();
     let mut day: Vec<&Task> = if is_root(me, &ids) {
-        tasks
-            .iter()
-            .filter(|t| !t.done && t.due == me.due && is_root(t, &ids))
+        col.iter()
+            .filter_map(|c| tasks.iter().find(|t| t.id == *c))
             .collect()
     } else {
-        tasks.iter().filter(|t| t.parent == me.parent).collect()
+        let mut v: Vec<&Task> = tasks.iter().filter(|t| t.parent == me.parent).collect();
+        v.sort_by(|a, b| {
+            (a.rank, a.created_at)
+                .partial_cmp(&(b.rank, b.created_at))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        v
     };
-    day.sort_by(|a, b| {
-        (a.rank, a.created_at)
-            .partial_cmp(&(b.rank, b.created_at))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
     let Some(p) = day.iter().position(|t| t.id == id) else {
         return vec![];
     };
@@ -695,17 +726,44 @@ fn reordered(tasks: &[Task], id: Id, mv: Move) -> Vec<(Id, f64)> {
         .collect()
 }
 
-fn reorder(app: &mut App, id: Id, mv: Move) {
-    for (tid, rank) in reordered(&app.tasks, id, mv) {
+fn reorder(app: &mut App, id: Id, mv: Move, col: &[Id]) {
+    for (tid, rank) in reordered(&app.tasks, id, mv, col) {
         if app.tasks.iter().any(|t| t.id == tid && t.rank != rank) {
             app.update_task(tid, |t| t.rank = rank);
         }
     }
 }
 
-/// O que o `f` numa mãe com filhas faz: se alguma filha está sendo feita, para todas;
-/// senão começa a primeira aberta que não está bloqueada nem em review.
-fn mother_doing_plan(kids: &[&Task]) -> MotherDoing {
+/// As mães da coluna do quadro onde `id` está (vazio pra filha ou fora do quadro).
+fn column_roots(tasks: &[Task], tab: Tab, id: Id) -> Vec<Id> {
+    board(tasks, tab)
+        .into_iter()
+        .map(|(_, v)| v.into_iter().map(|t| t.id).collect::<Vec<_>>())
+        .find(|v| v.contains(&id))
+        .unwrap_or_default()
+}
+
+/// `h`/`l`: a tarefa na mesma altura da coluna ao lado (pulando colunas vazias).
+fn column_jump(cols: &[Vec<Id>], selected: Option<Id>, step: i32) -> Option<Id> {
+    let (c, p) = selected.and_then(|s| {
+        cols.iter()
+            .enumerate()
+            .find_map(|(i, col)| col.iter().position(|x| *x == s).map(|p| (i, p)))
+    })?;
+    let mut i = c as i32 + step;
+    while i >= 0 && (i as usize) < cols.len() {
+        let col = &cols[i as usize];
+        if !col.is_empty() {
+            return Some(col[p.min(col.len() - 1)]);
+        }
+        i += step;
+    }
+    None
+}
+
+/// O que o `f` numa mãe com filhas faz: se ela está fazendo (por uma filha ou por ela mesma),
+/// para; senão começa a primeira filha aberta que não está bloqueada nem em review.
+fn mother_doing_plan(mother: &Task, kids: &[&Task]) -> MotherDoing {
     let doing: Vec<Id> = kids
         .iter()
         .filter(|k| !k.done && k.doing_since.is_some())
@@ -714,6 +772,9 @@ fn mother_doing_plan(kids: &[&Task]) -> MotherDoing {
     if !doing.is_empty() {
         return MotherDoing::Stop(doing);
     }
+    if derived_status(mother, kids) == Status::Doing {
+        return MotherDoing::StopMother;
+    }
     kids.iter()
         .find(|k| !k.done && matches!(k.own_status(), Status::Todo | Status::Paused))
         .map_or(MotherDoing::Nothing, |k| MotherDoing::Start(k.id))
@@ -721,7 +782,10 @@ fn mother_doing_plan(kids: &[&Task]) -> MotherDoing {
 
 #[derive(Debug, PartialEq)]
 enum MotherDoing {
+    /// Para as filhas que estão sendo feitas (e a mãe esquece o fazendo dela).
     Stop(Vec<Id>),
+    /// Nenhuma filha começou ainda e a mãe está fazendo: para a mãe.
+    StopMother,
     Start(Id),
     Nothing,
 }
@@ -729,13 +793,21 @@ enum MotherDoing {
 /// `f`: começa a fazer ou para, com um aviso. Numa mãe com filhas, age nas filhas.
 fn toggle_doing(app: &mut App, st: &mut TasksState, id: Id) {
     let kids: Vec<Task> = kids_of(&app.tasks, id).into_iter().cloned().collect();
+    let Some(me) = app.tasks.iter().find(|t| t.id == id).cloned() else {
+        return;
+    };
     if !kids.is_empty() {
         let refs: Vec<&Task> = kids.iter().collect();
-        match mother_doing_plan(&refs) {
+        match mother_doing_plan(&me, &refs) {
+            MotherDoing::StopMother => {
+                app.update_task(id, |x| x.pause());
+                app.toast(&format!("Parada: {}", me.title), ToastKind::Info);
+            }
             MotherDoing::Stop(ids) => {
                 for k in &ids {
                     app.update_task(*k, |x| x.pause());
                 }
+                app.update_task(id, |x| x.reset_stage());
                 app.toast(
                     &format!("Parou {} subtarefa(s)", ids.len()),
                     ToastKind::Info,
@@ -745,6 +817,7 @@ fn toggle_doing(app: &mut App, st: &mut TasksState, id: Id) {
                 app.update_task(k, |x| {
                     x.toggle_doing();
                 });
+                app.update_task(id, |x| x.reset_stage());
                 st.expanded.insert(id);
                 st.selected = Some(k);
                 if let Some(t) = app.tasks.iter().find(|t| t.id == k) {
@@ -758,9 +831,18 @@ fn toggle_doing(app: &mut App, st: &mut TasksState, id: Id) {
         }
         return;
     }
-    let was_blocked = app.tasks.iter().any(|t| t.id == id && t.blocked());
+    let was_blocked = me.blocked();
     let mut on = false;
     app.update_task(id, |x| on = x.toggle_doing());
+    // filha começou ou parou: daqui pra frente o status da mãe vem das filhas
+    if let Some(p) = me.parent
+        && app
+            .tasks
+            .iter()
+            .any(|m| m.id == p && (m.doing_since.is_some() || m.paused_at.is_some()))
+    {
+        app.update_task(p, |m| m.reset_stage());
+    }
     if let Some(t) = app.tasks.iter().find(|t| t.id == id) {
         let msg = match (on, was_blocked) {
             (true, true) => "Desbloqueada e fazendo agora",
@@ -888,68 +970,6 @@ fn remove(app: &mut App, st: &mut TasksState, id: Id) {
     st.undo = gone;
 }
 
-/// Régua de duas semanas: clicar escolhe o dia da tarefa nova e rola até ele.
-fn strip(app: &App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme: &Theme) {
-    let chosen = parse_date(st.date.trim(), today);
-    let w = ui.available_width();
-    let cell_w = w / STRIP_DAYS as f32;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 44.0), Sense::hover());
-    for i in 0..STRIP_DAYS {
-        let d = today + Duration::days(i);
-        let r = egui::Rect::from_min_size(
-            rect.min + egui::vec2(i as f32 * cell_w, 0.0),
-            egui::vec2(cell_w - 2.0, rect.height()),
-        );
-        let resp = ui.interact(r, ui.id().with(("dia", i)), Sense::click());
-        let sel = chosen == Some(d);
-        let count = app
-            .tasks
-            .iter()
-            .filter(|t| !t.done && t.due == Some(d))
-            .count();
-        let p = ui.painter();
-        if sel {
-            p.rect_filled(r, theme.radius(), theme.accent);
-        } else if resp.hovered() {
-            p.rect_filled(r, theme.radius(), theme.bg3);
-        }
-        let ink = if sel { theme.bg } else { theme.ink };
-        let dim = if sel { theme.bg } else { theme.dim };
-        p.text(
-            r.center_top() + egui::vec2(0.0, 5.0),
-            egui::Align2::CENTER_TOP,
-            weekday(d),
-            FontId::monospace(10.5),
-            dim,
-        );
-        p.text(
-            r.center_top() + egui::vec2(0.0, 18.0),
-            egui::Align2::CENTER_TOP,
-            d.day().to_string(),
-            FontId::monospace(14.0),
-            ink,
-        );
-        if count > 0 {
-            p.rect_filled(
-                egui::Rect::from_center_size(
-                    r.center_bottom() - egui::vec2(0.0, 3.0),
-                    egui::vec2((count.min(6) * 4) as f32, 2.0),
-                ),
-                0.0,
-                if sel { theme.bg } else { theme.accent_hi },
-            );
-        }
-        if resp
-            .on_hover_text("Escolhe o dia da tarefa nova (h / l)")
-            .clicked()
-        {
-            st.date = d.format("%d/%m/%Y").to_string();
-            st.scroll_to = Some(d);
-            st.focus_input = true;
-        }
-    }
-}
-
 /// Data + tarefa, Enter cria e continua no campo.
 fn composer(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme: &Theme) {
     let mut submit = false;
@@ -1026,116 +1046,15 @@ fn composer(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, t
     let mut t = Task::new(parsed.title);
     t.due = parsed.due.or(resolved);
     t.tags = parsed.tags;
-    st.scroll_to = t.due;
+    // na subaba Estudo, já nasce de estudo
+    if st.tab == Tab::Study && !t.is_study() {
+        t.tags.push(TAG_STUDY.to_string());
+    }
+    t.start_if_new();
     st.selected = Some(t.id);
     app.save_task(t);
     st.input.clear();
     st.focus_input = true;
-}
-
-fn list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme: &Theme) {
-    // o `&app.tasks` não pode ficar emprestado enquanto a linha mexe na tarefa
-    let owned: Vec<(Group, Vec<Task>)> = groups(&app.tasks, today)
-        .into_iter()
-        .map(|(g, v)| (g, v.into_iter().cloned().collect()))
-        .collect();
-    for (group, tasks) in owned {
-        let (title, color) = match &group {
-            Group::Overdue => (format!("Atrasadas · {}", tasks.len()), theme.err),
-            Group::Day(d) if *d == today => (day_title(*d, today), theme.accent_hi),
-            Group::Day(d) => (day_title(*d, today), theme.ink),
-            Group::Later => ("Mais tarde".to_string(), theme.dim),
-            Group::NoDate | Group::Finished | Group::Status(_) | Group::Child => {
-                ("Sem data".to_string(), theme.dim)
-            }
-        };
-        ui.add_space(8.0);
-        let header = ui.horizontal(|ui| {
-            ui.label(RichText::new(&title).strong().color(color));
-            if group == Group::Overdue
-                && ui
-                    .small_button("mandar tudo pra hoje")
-                    .on_hover_text("Reagenda as atrasadas pra hoje (H)")
-                    .clicked()
-            {
-                send_overdue_to_today(app, today);
-            }
-        });
-        if let Group::Day(d) = group
-            && st.scroll_to == Some(d)
-        {
-            header.response.scroll_to_me(Some(Align::TOP));
-            st.scroll_to = None;
-        }
-        let r = header.response.rect;
-        ui.painter().hline(
-            r.left()..=ui.max_rect().right(),
-            r.bottom() + 2.0,
-            Stroke::new(1.0, theme.border),
-        );
-        ui.add_space(4.0);
-        for t in &tasks {
-            row(app, ui, st, t, &group, today, theme);
-        }
-    }
-    let n = app.tasks.iter().filter(|t| t.done).count();
-    if n > 0 {
-        ui.add_space(12.0);
-        if ui
-            .add(
-                egui::Button::new(RichText::new(format!("▸ Concluídas · {n}")).color(theme.dim))
-                    .frame(false),
-            )
-            .on_hover_text("Ver as concluídas (c)")
-            .clicked()
-        {
-            set_tab(st, Tab::Done);
-        }
-    }
-    ui.add_space(24.0);
-}
-
-/// Subaba Backlog: os grupos de `backlog_groups`.
-fn backlog_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, theme: &Theme) {
-    let owned: Vec<(Group, Vec<Task>)> = backlog_groups(&app.tasks)
-        .into_iter()
-        .map(|(g, v)| (g, v.into_iter().cloned().collect()))
-        .collect();
-    for (group, tasks) in owned {
-        let (title, color) = match group {
-            Group::Status(Status::Doing) => ("Fazendo agora", theme.accent_hi),
-            Group::Status(Status::Blocked) => ("Bloqueadas", theme.err),
-            Group::Status(Status::Review) => ("Code review", theme.attention),
-            Group::Status(Status::Paused) => ("Paradas (comecei e larguei)", theme.warn),
-            _ => ("Não comecei", theme.dim),
-        };
-        ui.add_space(8.0);
-        let header = ui.label(
-            RichText::new(format!("{title} · {}", tasks.len()))
-                .strong()
-                .color(color),
-        );
-        let r = header.rect;
-        ui.painter().hline(
-            r.left()..=ui.max_rect().right(),
-            r.bottom() + 2.0,
-            Stroke::new(1.0, theme.border),
-        );
-        ui.add_space(4.0);
-        if tasks.is_empty() {
-            ui.label(
-                RichText::new(
-                    "Nada agora. Selecione uma tarefa (ou subtarefa) e aperte f pra começar.",
-                )
-                .small()
-                .color(theme.dim),
-            );
-        }
-        for t in &tasks {
-            row(app, ui, st, t, &group, today, theme);
-        }
-    }
-    ui.add_space(24.0);
 }
 
 /// Contadores no topo da subaba Concluídas.
@@ -1205,7 +1124,7 @@ fn done_list(app: &mut App, ui: &mut Ui, st: &mut TasksState, today: NaiveDate, 
 
 const ROW_H: f32 = 26.0;
 const NOTE_H: f32 = 16.0;
-const ROW_KEYS: &str = "f começa/para · F não comecei · x conclui · e edita · t tags · b bloqueia · B motivo · r code review · m descrição · s subtarefas · S nova subtarefa · J K sobe/desce · Home End topo/fim · < > muda o dia · 1 2 3 0 hoje/amanhã/semana/sem data · d apaga";
+const ROW_KEYS: &str = "f começa/para · x conclui · e edita · t tags · b bloqueia · B motivo · r code review · m descrição · s subtarefas · S nova subtarefa · J K sobe/desce · h l outra coluna · Home End topo/fim · < > muda o dia · 1 2 3 0 hoje/amanhã/semana/sem data · d apaga";
 
 /// Chip desenhado direto no painter, alinhado pela direita em `right`. Devolve a largura.
 fn paint_chip(ui: &Ui, right: f32, cy: f32, text: &str, color: Color32, theme: &Theme) -> f32 {
@@ -1461,9 +1380,7 @@ fn task_row(
             g,
             theme.dim,
         );
-    } else if !matches!(group, Group::Day(_))
-        && let Some(d) = t.due
-    {
+    } else if let Some(d) = t.due {
         let label = due_label(d, today);
         let color = if d < today && !t.done {
             theme.err
@@ -1705,15 +1622,18 @@ fn task_row(
             ("Mover pro fim  (End)", Move::Bottom),
         ] {
             if ui.button(label).clicked() {
-                reorder(app, t.id, mv);
+                // o menu não sabe a coluna: J/K ajeita entre as irmãs ou as mães da mesma coluna
+                let col = column_roots(&app.tasks, st.tab, t.id);
+                reorder(app, t.id, mv, &col);
                 ui.close();
             }
         }
         ui.separator();
         if !t.done {
             let label = if has_kids {
-                match mother_doing_plan(&kid_refs) {
+                match mother_doing_plan(t, &kid_refs) {
                     MotherDoing::Stop(_) => "Parar as subtarefas  (f)",
+                    MotherDoing::StopMother => "Parar  (f)",
                     _ => "Começar a próxima subtarefa  (f)",
                 }
             } else if t.doing_since.is_some() {
@@ -1723,13 +1643,6 @@ fn task_row(
             };
             if ui.button(label).clicked() {
                 toggle_doing(app, st, t.id);
-                ui.close();
-            }
-            if !has_kids
-                && t.stage() != Stage::Todo
-                && ui.button("Voltar pra não comecei  (Shift+F)").clicked()
-            {
-                app.update_task(t.id, |x| x.reset_stage());
                 ui.close();
             }
             ui.separator();
@@ -1871,65 +1784,68 @@ mod tests {
         t
     }
 
-    #[test]
-    fn agrupa_como_o_proximos_do_todoist() {
-        let today = day(10);
-        let tasks = vec![
-            task("atrasada", Some(day(1))),
-            task("hoje", Some(day(10))),
-            task("amanha", Some(day(11))),
-            task("longe", Some(day(28))),
-            task("solta", None),
-        ];
-        let g = groups(&tasks, today);
-        assert_eq!(g[0].0, Group::Overdue);
-        assert_eq!(g[0].1[0].title, "atrasada");
-        assert_eq!(g[1].0, Group::Day(today));
-        assert_eq!(g[1].1[0].title, "hoje");
-        assert_eq!(g[2].1[0].title, "amanha");
-        // dias vazios aparecem, dá pra ver a semana
-        assert_eq!(g[3].0, Group::Day(day(12)));
-        assert!(g[3].1.is_empty());
-        assert_eq!(g[8].0, Group::Later);
-        assert_eq!(g[9].0, Group::NoDate);
-        assert_eq!(due_now(&tasks, today), 2);
+    /// Títulos de cada coluna do quadro.
+    fn cols(v: &[Task], tab: Tab) -> Vec<(Status, Vec<String>)> {
+        board(v, tab)
+            .into_iter()
+            .map(|(s, ts)| (s, ts.iter().map(|t| t.title.clone()).collect()))
+            .collect()
     }
 
     #[test]
-    fn backlog_separa_fazendo_parada_e_nao_comecei() {
+    fn farol_tem_fazendo_bloqueadas_review_e_paradas_nessa_ordem() {
         let mut a = task("a", None);
+        a.start_if_new();
         let mut b = task("b", None);
-        let c = task("c", Some(day(10)));
+        b.start_if_new();
+        assert!(!b.toggle_doing(), "f para: vai pra Paradas");
+        let c = task("nunca começada", Some(day(10)));
         let mut d = task("d", None);
-        assert!(a.toggle_doing());
-        assert!(b.toggle_doing());
-        assert!(!b.toggle_doing());
         d.toggle_blocked();
         let mut e = task("e", None);
         e.toggle_tag(TAG_REVIEW);
-        let v = vec![a.clone(), b, c, d, e];
-        let g = backlog_groups(&v);
-        let names = |i: usize| g[i].1.iter().map(|t| t.title.as_str()).collect::<Vec<_>>();
-        // Fazendo agora · Não comecei · Paradas · Code review · Bloqueadas
-        assert_eq!(g[0].0, Group::Status(Status::Doing));
-        assert_eq!(names(0), ["a"]);
-        assert_eq!(g[1].0, Group::Status(Status::Todo));
-        assert_eq!(names(1), ["c"]);
-        assert_eq!(g[2].0, Group::Status(Status::Paused));
-        assert_eq!(names(2), ["b"]);
-        assert_eq!(g[3].0, Group::Status(Status::Review));
-        assert_eq!(names(3), ["e"]);
-        assert_eq!(g[4].0, Group::Status(Status::Blocked));
-        assert_eq!(names(4), ["d"]);
-        // concluir tira do backlog
-        a.done = true;
-        a.touch();
-        assert_eq!(a.stage(), Stage::Todo);
+        let mut done = task("feita", None);
+        done.done = true;
+        let v = vec![a, b, c, d, e, done];
+        let g = cols(&v, Tab::Farol);
+        let order: Vec<Status> = g.iter().map(|(s, _)| *s).collect();
+        assert_eq!(order, COLUMNS);
+        assert_eq!(g[0].1, ["a"]);
+        assert_eq!(g[1].1, ["d"]);
+        assert_eq!(g[2].1, ["e"]);
+        // nunca começada fica junto das paradas; a que parou por último vem antes
+        assert_eq!(g[3].1.len(), 2);
+        assert!(g[3].1.contains(&"b".to_string()));
+        assert!(g[3].1.contains(&"nunca começada".to_string()));
     }
 
-    /// Só as mães aparecem; a seção vem do status derivado das filhas.
     #[test]
-    fn backlog_mostra_so_as_maes_pelo_status_das_filhas() {
+    fn estudo_sai_do_farol_a_menos_que_esteja_sendo_feito() {
+        let mut ler = task("ler DDIA", None);
+        ler.toggle_tag(TAG_STUDY);
+        ler.start_if_new();
+        assert!(ler.doing_since.is_none(), "estudo nasce parado");
+        let mut curso = task("curso de Rust", None);
+        curso.toggle_tag(TAG_STUDY);
+        curso.toggle_doing();
+        let mut normal = task("deploy", None);
+        normal.start_if_new();
+        let v = vec![ler, curso, normal];
+        let farol = cols(&v, Tab::Farol);
+        assert_eq!(farol[0].1.len(), 2);
+        assert!(farol[0].1.contains(&"curso de Rust".to_string()));
+        assert!(
+            farol[3].1.is_empty(),
+            "o estudo parado não aparece no Farol"
+        );
+        let estudo = cols(&v, Tab::Study);
+        assert_eq!(estudo[0].1, ["curso de Rust"]);
+        assert_eq!(estudo[3].1, ["ler DDIA"]);
+    }
+
+    /// Só as mães aparecem; a coluna vem do status derivado das filhas.
+    #[test]
+    fn quadro_mostra_so_as_maes_pelo_status_das_filhas() {
         let seguro = task("Seguro", Some(day(10)));
         let mut wallet = Task::child_of(seguro.id, "Subir Pr Wallet");
         wallet.toggle_blocked();
@@ -1950,21 +1866,12 @@ mod tests {
             pronta.clone(),
             p1,
         ];
-        let g = backlog_groups(&v);
+        let g = board(&v, Tab::Farol);
         let ids = |i: usize| g[i].1.iter().map(|t| t.id).collect::<Vec<_>>();
-        assert_eq!(g[0].0, Group::Status(Status::Doing));
-        // tudo feito fica em "fazendo agora", antes (só falta concluir)
+        // tudo feito fica em Fazendo, antes (só falta concluir)
         assert_eq!(ids(0), [pronta.id, seguro.id]);
-        assert_eq!(g[1].0, Group::Status(Status::Blocked));
         assert_eq!(ids(1), [motor.id]);
-        // na lista por dia, também só as mães
-        let day_ids: Vec<Id> = groups(&v, day(10))
-            .iter()
-            .flat_map(|(_, t)| t.iter().map(|t| t.id))
-            .collect();
-        assert_eq!(day_ids.len(), 3);
-        let st = root_statuses(&v);
-        assert_eq!(st.len(), 3);
+        assert_eq!(root_statuses(&v).len(), 3);
     }
 
     #[test]
@@ -1975,23 +1882,80 @@ mod tests {
         let mut b = Task::child_of(p.id, "b");
         b.toggle_tag(TAG_REVIEW);
         let c = Task::child_of(p.id, "c");
-        assert_eq!(mother_doing_plan(&[&a, &b, &c]), MotherDoing::Start(c.id));
+        assert_eq!(
+            mother_doing_plan(&p, &[&a, &b, &c]),
+            MotherDoing::Start(c.id)
+        );
         let mut c2 = c.clone();
         c2.toggle_doing();
         assert_eq!(
-            mother_doing_plan(&[&a, &b, &c2]),
+            mother_doing_plan(&p, &[&a, &b, &c2]),
             MotherDoing::Stop(vec![c.id])
         );
-        assert_eq!(mother_doing_plan(&[&a, &b]), MotherDoing::Nothing);
+        assert_eq!(mother_doing_plan(&p, &[&a, &b]), MotherDoing::Nothing);
+        // mãe nasceu fazendo e nenhuma filha começou: f para a mãe
+        let mut q = task("q", None);
+        q.start_if_new();
+        let k = Task::child_of(q.id, "k");
+        assert_eq!(mother_doing_plan(&q, &[&k]), MotherDoing::StopMother);
     }
 
     #[test]
-    fn concluida_sai_dos_grupos() {
-        let mut t = task("x", Some(day(10)));
-        t.done = true;
-        let v = vec![t];
-        assert!(groups(&v, day(10)).iter().all(|(_, g)| g.is_empty()));
-        assert_eq!(due_now(&v, day(10)), 0);
+    fn h_l_pula_pra_coluna_do_lado_na_mesma_altura() {
+        let ids: Vec<Id> = (0..5).map(|_| Id::new_v4()).collect();
+        let cols = vec![
+            vec![ids[0], ids[1], ids[2]],
+            vec![],
+            vec![ids[3]],
+            vec![ids[4]],
+        ];
+        assert_eq!(
+            column_jump(&cols, Some(ids[2]), 1),
+            Some(ids[3]),
+            "pula a vazia"
+        );
+        assert_eq!(column_jump(&cols, Some(ids[3]), -1), Some(ids[0]));
+        assert_eq!(column_jump(&cols, Some(ids[4]), 1), None);
+        assert_eq!(column_jump(&cols, None, 1), None);
+    }
+
+    #[test]
+    fn j_k_reordena_dentro_da_coluna_e_entre_irmas() {
+        let mut v: Vec<Task> = ["a", "b", "c"].iter().map(|n| task(n, None)).collect();
+        let col: Vec<Id> = v.iter().map(|t| t.id).collect();
+        let c = v[2].id;
+        for (id, r) in reordered(&v, c, Move::Top, &col) {
+            v.iter_mut().find(|t| t.id == id).unwrap().rank = r;
+        }
+        let mut by_rank = v.clone();
+        by_rank.sort_by(|a, b| a.rank.partial_cmp(&b.rank).unwrap());
+        let t: Vec<&str> = by_rank.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(t, ["c", "a", "b"]);
+        assert!(
+            reordered(&v, c, Move::Up, &[c, v[0].id, v[1].id]).is_empty(),
+            "já no topo"
+        );
+        // filha: entre as irmãs, sem olhar a coluna
+        let p = task("p", None);
+        let mut kids: Vec<Task> = ["x", "y", "z"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut k = Task::child_of(p.id, *n);
+                k.rank = i as f64;
+                k
+            })
+            .collect();
+        let mut w = vec![p.clone()];
+        w.append(&mut kids);
+        let z = w[3].id;
+        let r = reordered(&w, z, Move::Top, &[]);
+        assert_eq!(r.len(), 3);
+        for (id, rank) in r {
+            w.iter_mut().find(|t| t.id == id).unwrap().rank = rank;
+        }
+        let order: Vec<&str> = kids_of(&w, p.id).iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(order, ["z", "x", "y"]);
     }
 
     #[test]
@@ -2007,55 +1971,6 @@ mod tests {
         t.touch();
         assert_eq!(t.done_at, None);
         assert_eq!(t.finished_at(), None);
-    }
-
-    #[test]
-    fn j_k_reordena_dentro_do_dia() {
-        let today = day(10);
-        let mut tasks = vec![
-            task("a", Some(today)),
-            task("b", Some(today)),
-            task("c", Some(today)),
-            task("outro dia", Some(day(11))),
-        ];
-        for (i, t) in tasks.iter_mut().enumerate() {
-            t.created_at += Duration::seconds(i as i64);
-        }
-        let c = tasks[2].id;
-        for (id, r) in reordered(&tasks, c, Move::Up) {
-            tasks.iter_mut().find(|t| t.id == id).unwrap().rank = r;
-        }
-        let titles: Vec<&str> = groups(&tasks, today)[0]
-            .1
-            .iter()
-            .map(|t| t.title.as_str())
-            .collect();
-        assert_eq!(titles, ["a", "c", "b"]);
-        // já no topo do dia: não mexe
-        let a = tasks[0].id;
-        assert!(reordered(&tasks, a, Move::Up).is_empty());
-        // b (último) vai pro topo; a e c descem uma casa
-        let b = tasks[1].id;
-        for (id, r) in reordered(&tasks, b, Move::Top) {
-            tasks.iter_mut().find(|t| t.id == id).unwrap().rank = r;
-        }
-        let titles: Vec<&str> = groups(&tasks, today)[0]
-            .1
-            .iter()
-            .map(|t| t.title.as_str())
-            .collect();
-        assert_eq!(titles, ["b", "a", "c"]);
-        assert!(reordered(&tasks, b, Move::Top).is_empty());
-        let a = tasks[0].id;
-        for (id, r) in reordered(&tasks, a, Move::Bottom) {
-            tasks.iter_mut().find(|t| t.id == id).unwrap().rank = r;
-        }
-        let titles: Vec<&str> = groups(&tasks, today)[0]
-            .1
-            .iter()
-            .map(|t| t.title.as_str())
-            .collect();
-        assert_eq!(titles, ["b", "c", "a"]);
     }
 
     #[test]
@@ -2083,30 +1998,6 @@ mod tests {
         toggle_expanded(&mut st, &a, true);
         assert!(!st.expanded.contains(&a.id));
         assert_eq!(st.selected, Some(a.id));
-    }
-
-    #[test]
-    fn j_k_numa_filha_reordena_entre_as_irmas() {
-        let p = task("p", Some(day(10)));
-        let mut kids: Vec<Task> = ["a", "b", "c"]
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                let mut k = Task::child_of(p.id, *n);
-                k.rank = i as f64;
-                k
-            })
-            .collect();
-        let mut v = vec![p.clone(), task("outra mãe", Some(day(10)))];
-        v.append(&mut kids);
-        let c = v[4].id;
-        let r = reordered(&v, c, Move::Top);
-        assert_eq!(r.len(), 3, "só as irmãs, sem as mães do dia");
-        for (id, rank) in r {
-            v.iter_mut().find(|t| t.id == id).unwrap().rank = rank;
-        }
-        let order: Vec<&str> = kids_of(&v, p.id).iter().map(|t| t.title.as_str()).collect();
-        assert_eq!(order, ["c", "a", "b"]);
     }
 
     #[test]

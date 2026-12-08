@@ -547,11 +547,11 @@ fn splash() {
     shot(&mut h, "assistente");
 }
 
-/// Backlog com subtarefas: só as mães por status (derivado das filhas), uma aberta com as filhas.
+/// Farol com subtarefas: quadro com só as mães por status (derivado das filhas), uma aberta.
 #[test]
-fn backlog_com_subtarefas() {
+fn farol_com_subtarefas() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _dir = sandbox("backlog-subtarefas");
+    let _dir = sandbox("farol-subtarefas");
     let mut h = harness([1400.0, 860.0]);
     settle(&mut h, 300);
     let app = h.state_mut().as_mut().unwrap();
@@ -614,15 +614,29 @@ fn backlog_com_subtarefas() {
     solta.due = Some(today);
     let mut pr = Task::new("PR do notificador");
     pr.toggle_tag(aic_core::TAG_REVIEW);
-    for t in [seguro, motor, solta, pr].into_iter().chain(kids) {
+    let mut ddia = Task::new("Ler DDIA cap. 5");
+    ddia.toggle_tag(aic_core::TAG_STUDY);
+    let mut docs = Task::new("Atualizar o README do motor");
+    docs.toggle_doing();
+    docs.toggle_doing();
+    let mut hermes = Task::new("Hermes /clt: endpoint de cancelar");
+    hermes.start_if_new();
+    for t in [seguro, motor, solta, pr, ddia, docs, hermes]
+        .into_iter()
+        .chain(kids)
+    {
         app.save_task(t);
     }
     aic_app::ui::tasks::open(app);
     app.tasks_ui.focus_input = false;
-    app.tasks_ui.tab = aic_app::ui::tasks::Tab::Backlog;
+    app.tasks_ui.tab = aic_app::ui::tasks::Tab::Farol;
     app.tasks_ui.selected = Some(seguro_id);
     settle(&mut h, 200);
     h.key_press(egui::Key::S);
     settle(&mut h, 300);
-    shot(&mut h, "tarefas-backlog");
+    shot(&mut h, "tarefas-farol");
+    let app = h.state_mut().as_mut().unwrap();
+    app.tasks_ui.tab = aic_app::ui::tasks::Tab::Study;
+    settle(&mut h, 200);
+    shot(&mut h, "tarefas-estudo");
 }
